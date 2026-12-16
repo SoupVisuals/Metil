@@ -83,6 +83,7 @@ pub struct Prepared {
     track: Track,
     pcm: Vec<f32>,
     hit: bool,
+    buildup: Vec<f32>,
 }
 
 pub fn prepare(path: &Path, rate: u32, channels: usize, playback: bool) -> Result<Prepared> {
@@ -103,7 +104,7 @@ pub fn prepare(path: &Path, rate: u32, channels: usize, playback: bool) -> Resul
         .and_then(|b| Track::read(&b, key.as_bytes(), rate, channels).ok())
         .filter(|t| !playback || t.frames() == (pcm.len() / channels) as u64);
     let hit = cached.is_some();
-    let track = if let Some(track) = cached {
+    let mut track = if let Some(track) = cached {
         track
     } else {
         if !playback {
@@ -126,6 +127,7 @@ pub fn prepare(path: &Path, rate: u32, channels: usize, playback: bool) -> Resul
         }
         track
     };
+    let buildup = track.refine_context()?;
     let frames = track.frames();
     println!(
         "{} in {:?}, {} frames, {} beats, first beat {:?} ms, {}",
@@ -139,7 +141,12 @@ pub fn prepare(path: &Path, rate: u32, channels: usize, playback: bool) -> Resul
             .map(|f| f * 1000 / rate as u64),
         file.display()
     );
-    Ok(Prepared { track, pcm, hit })
+    Ok(Prepared {
+        track,
+        pcm,
+        hit,
+        buildup,
+    })
 }
 
 #[derive(Default)]
@@ -157,6 +164,8 @@ pub struct Player {
     clock: Arc<Clock>,
     track: Track,
     epoch: Instant,
+    preview: Vec<f32>,
+    pub buildup: f32,
     pub hit: bool,
     pub rate: u32,
     pub name: String,
@@ -176,7 +185,12 @@ impl Player {
                 && matches!(channels, 1 | 2),
             "Expected mono/stereo f32 at 44.1 or 48 kHz"
         );
-        let Prepared { track, pcm, hit } = prepare(path, rate, channels, true)?;
+        let Prepared {
+            track,
+            pcm,
+            hit,
+            buildup,
+        } = prepare(path, rate, channels, true)?;
         let clock = Arc::new(Clock::default());
         let output = clock.clone();
         let error = clock.clone();
@@ -227,6 +241,8 @@ impl Player {
             _stream: stream,
             clock,
             track,
+            preview: buildup,
+            buildup: 0.,
             epoch,
             hit,
             rate,
@@ -244,7 +260,8 @@ impl Player {
     pub fn failed(&self) -> bool {
         self.clock.failed.load(Ordering::Acquire)
     }
-    pub fn sample(&self) -> Snapshot {
+    pub fn sample(&mut self) -> Snapshot {
+        self.buildup = 0.;
         self.clock.ready.store(true, Ordering::Release);
         if self.clock.restart.load(Ordering::Acquire) {
             return Snapshot::default();
@@ -256,6 +273,12 @@ impl Player {
             return Snapshot::default();
         }
         let frame = ((now - start) as u128 * self.rate as u128 / 1_000_000_000) as u64;
-        self.track.at(frame.min(submitted)).unwrap_or_default()
+        let pos = frame.min(submitted);
+        self.buildup = self
+            .preview
+            .get(pos as usize / metil::cache::HOP)
+            .copied()
+            .unwrap_or_default();
+        self.track.at(pos).unwrap_or_default()
     }
 }

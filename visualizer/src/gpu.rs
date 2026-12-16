@@ -26,7 +26,8 @@ pub struct Uniforms {
     pub phase: f32,
     pub spark_time: f32,
     pub surge: f32,
-    pub padding: [f32; 2],
+    pub buildup: f32,
+    pub impact: f32,
 }
 const _: () = assert!(size_of::<Uniforms>() == 11 * 16);
 
@@ -39,7 +40,8 @@ impl Uniforms {
             self.surge = 1.;
         }
         let next = self.surge * (-dt / DECAY).exp();
-        self.spark_time += (0.32 + 0.32 * self.intensity) * dt + 3.6 * DECAY * (self.surge - next);
+        self.spark_time += (0.32 + 0.32 * self.intensity) * (1. - 0.75 * self.buildup) * dt
+            + 3.6 * DECAY * (self.surge - next);
         self.surge = next;
     }
 }

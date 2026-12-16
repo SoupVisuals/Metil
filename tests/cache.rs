@@ -43,3 +43,20 @@ fn rejects_stale_or_corrupt_data() {
     bytes[80] ^= 1;
     assert!(Track::read(&bytes, &[1; 32], 44100, 2).is_err());
 }
+
+#[test]
+fn short_recording_recovers_the_beats_used_to_lock() {
+    for rate in [44100, 48000] {
+        let step = rate / 2;
+        let mut pcm = vec![0.; step * 5];
+        for i in 0..5 {
+            pcm[i * step + 400] = 1.;
+        }
+        let t = Track::analyze(&pcm, rate as u32, 1).unwrap();
+        for i in 0..5 {
+            let at = t.at((i * step + 1700) as u64).unwrap();
+            assert_eq!(at.beat_count, i as u64 + 1, "rate {rate}, beat {i}");
+            assert!((at.rhythm.unwrap().bpm - 120.).abs() < 1.);
+        }
+    }
+}

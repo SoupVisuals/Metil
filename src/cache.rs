@@ -1,6 +1,8 @@
 //! Optional offline analysis for a host with a known track and playback position.
 //! Build and validate away from audio callbacks. Lookup never performs I/O.
+mod context;
 use crate::{Analyzer, Mood, Onset, Rhythm, Snapshot};
+pub use context::{Cue, analyze_context};
 use std::io::{self, ErrorKind, Write};
 
 pub const HOP: usize = 256;
@@ -121,6 +123,30 @@ impl Track {
         Ok(track)
     }
 
+    /// Apply the same contextual pass as loopback to an entire local track.
+    pub fn refine_context(&mut self) -> Result<Vec<f32>, crate::Error> {
+        let cues = analyze_context(&[self])?;
+        self.apply_rhythm(&cues);
+        for (s, c) in self.snapshots.iter_mut().zip(&cues) {
+            s.mood = c.mood;
+        }
+        Ok(cues.into_iter().map(|c| c.buildup).collect())
+    }
+
+    fn apply_rhythm(&mut self, cues: &[Cue]) {
+        let mut count = 0;
+        let mut last = None;
+        for (i, (s, c)) in self.snapshots.iter_mut().zip(cues).enumerate() {
+            if let Some(b) = c.beat {
+                count += 1;
+                last = Some((i * HOP + b as usize) as u64);
+            }
+            s.last_beat_frame = last;
+            s.beat_count = count;
+            s.rhythm = c.rhythm;
+        }
+    }
+
     pub fn frames(&self) -> u64 {
         self.frames
     }
@@ -161,6 +187,7 @@ impl Track {
     }
 
     fn refine(&mut self) {
+        self.apply_rhythm(&context::startup(self));
         let mut beats = Vec::new();
         for s in &self.snapshots {
             if let Some(f) = s.last_beat_frame
@@ -169,29 +196,11 @@ impl Track {
                 beats.push(f);
             }
         }
-        // Estimate the grid from several observed beats. Only extend a
-        // stable run into nearby active audio, never through leading silence.
-        if beats.len() < 5 {
+        if beats.len() < 4 {
             return;
         }
-        let period = (beats[4] - beats[0]) as f64 / 4.;
-        if beats[..5]
-            .windows(2)
-            .any(|w| ((w[1] - w[0]) as f64 - period).abs() > period * 0.05)
-        {
-            return;
-        }
+        let period = (beats[1] - beats[0]) as f64;
         let mut repaired = Vec::new();
-        for k in (1..=8).rev() {
-            let f = beats[0] as f64 - period * k as f64;
-            if f < 0. {
-                continue;
-            }
-            let frame = f.round() as u64;
-            if self.supported(frame) {
-                repaired.push(frame);
-            }
-        }
         // Bridge isolated missing hits only when the following run confirms
         // the same period and phase and the intervening audio is active.
         for (i, &f) in beats.iter().enumerate() {

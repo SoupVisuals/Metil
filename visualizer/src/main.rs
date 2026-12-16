@@ -1,6 +1,7 @@
 mod audio;
 mod capture;
 mod gpu;
+mod monitor;
 mod player;
 mod system_cache;
 
@@ -16,6 +17,7 @@ const FOOTER: f32 = 44.;
 
 struct Visualizer {
     source: Source,
+    monitor: monitor::Monitor,
     gpu: Surface,
     data: Uniforms,
     last: Instant,
@@ -52,6 +54,7 @@ impl Visualizer {
             ..Default::default()
         };
         self.last_beat = (0, 0);
+        self.monitor = monitor::Monitor::new();
         cx.notify();
     }
 }
@@ -62,14 +65,21 @@ impl Render for Visualizer {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.08);
         self.last = now;
-        let snap = self.source.sample(dt);
+        let snap = self.source.sample(dt, &mut self.monitor);
         if snap.end_frame.is_none() || self.last_beat.0 != snap.generation {
             self.data.beat = 0.;
             self.data.surge = 0.;
+            self.data.buildup = 0.;
             self.data.pulse = 0.;
         }
         let key = (snap.generation, snap.beat_count);
-        let new_beat = key != self.last_beat && snap.beat_count > 0 && snap.rhythm.is_some();
+        // A cache miss between the beat and this render can clear rhythm
+        // while the cumulative counter still contains a valid fresh pulse.
+        let new_beat = key != self.last_beat
+            && snap
+                .last_beat_frame
+                .zip(snap.end_frame)
+                .is_some_and(|(beat, end)| end.saturating_sub(beat) <= self.source.rate as u64 / 8);
         if snap.end_frame.is_some() {
             self.last_beat = key;
         }
@@ -78,13 +88,21 @@ impl Render for Visualizer {
         self.data.brightness += (brightness - self.data.brightness) * mix;
         self.data.intensity += (intensity - self.data.intensity) * mix;
         if self.motion {
+            let target = self.source.buildup();
+            self.data.buildup += (target - self.data.buildup) * (1. - (-dt * 18.).exp());
             self.data.time += dt * (0.45 + 1.35 * self.data.intensity);
             self.data.advance_sparks(dt, new_beat);
         }
+        if new_beat {
+            // Hold the strength of this hit throughout its release.
+            self.data.impact = 0.52
+                + 0.48
+                    * ((snap.bass + 0.5 * snap.rms + snap.attack) * 2.)
+                        .clamp(0., 1.)
+                        .sqrt();
+        }
         self.data.phase = snap.rhythm.map_or(0., |r| r.phase);
-        self.data.beat = if snap.rhythm.is_none() {
-            0.
-        } else if new_beat {
+        self.data.beat = if new_beat {
             1.
         } else {
             self.data.beat * (-dt * 4.).exp()
@@ -114,6 +132,14 @@ impl Render for Visualizer {
             cx.quit();
         }
 
+        let width = f32::from(size.width);
+        let tiles = self.monitor.view(
+            now,
+            width,
+            self.source.player().is_some(),
+            snap.rhythm.map(|r| r.confidence),
+            self.motion,
+        );
         let demo = self.source.is_demo();
         let bpm = snap
             .rhythm
@@ -174,24 +200,28 @@ impl Render for Visualizer {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_6()
+                    .px(px(if width < 705. { 12. } else { 24. }))
                     .h(px(HEADER))
                     .border_b_1()
                     .border_color(rgb(0x20293a))
-                    .child(
-                        div().flex().items_center().gap_3().child(logo).child(
-                            div()
-                                .text_color(rgb(0xf5f8ff))
-                                .text_size(px(21.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Metil"),
-                        ),
-                    )
+                    .child(div().flex().items_center().gap_3().child(logo).when(
+                        width >= 640.,
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_color(rgb(0xf5f8ff))
+                                    .text_size(px(21.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Metil"),
+                            )
+                        },
+                    ))
+                    .child(tiles)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap(px(if width < 640. { 7. } else { 12. }))
                             .child(
                                 div()
                                     .id("scene")
@@ -320,6 +350,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 cx.new(|_| Visualizer {
                     source,
+                    monitor: monitor::Monitor::new(),
                     gpu,
                     data: Uniforms::default(),
                     last: Instant::now(),

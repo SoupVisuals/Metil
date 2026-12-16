@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "metil"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "realfft",
@@ -2826,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "metil-visualizer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",

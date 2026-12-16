@@ -1,6 +1,7 @@
-use crate::capture::Capture;
+use crate::{capture::Capture, monitor::Monitor};
 use anyhow::Result;
 use metil::{Analyzer, Onset, Reader, Snapshot};
+use std::time::Instant;
 use std::{f32::consts::TAU, sync::atomic::Ordering};
 pub struct Source {
     reader: Option<Reader>,
@@ -36,6 +37,13 @@ impl Source {
             input: Input::System(capture),
         })
     }
+    pub fn buildup(&self) -> f32 {
+        match &self.input {
+            Input::Local(p) => p.buildup,
+            Input::System(c) => c.buildup,
+            _ => 0.,
+        }
+    }
     pub fn cached(&self) -> bool {
         matches!(&self.input,Input::System(c) if c.cached)
     }
@@ -61,11 +69,19 @@ impl Source {
         matches!(&self.input,Input::System(c) if c.failed.load(Ordering::Relaxed))
     }
 
-    pub fn sample(&mut self, dt: f32) -> Snapshot {
-        if let Input::Local(player) = &self.input {
-            return player.sample();
+    pub fn sample(&mut self, dt: f32, monitor: &mut Monitor) -> Snapshot {
+        if let Input::Local(player) = &mut self.input {
+            let start = Instant::now();
+            let s = player.sample();
+            if s.end_frame.is_some() {
+                monitor.record(start.elapsed().as_secs_f32() * 1e6);
+            }
+            return s;
         }
         if let Input::System(c) = &mut self.input {
+            while let Ok(us) = c.timings.pop() {
+                monitor.record(us);
+            }
             return c.sample();
         }
         if let Input::Demo { audio, first } = &mut self.input {
@@ -96,7 +112,9 @@ impl Source {
                         *x *= 0.65;
                     }
                 }
+                let start = Instant::now();
                 audio.process(&pcm[..n], *first).unwrap();
+                monitor.record(start.elapsed().as_secs_f32() * 1e6);
                 *first += n as u64;
                 remaining -= n;
             }
@@ -114,8 +132,9 @@ mod tests {
     #[test]
     fn demo_tracks_kicks_instead_of_subdivisions() {
         let mut source = Source::demo();
+        let mut monitor = Monitor::new();
         for i in 0..480 {
-            let snapshot = source.sample(1. / 60.);
+            let snapshot = source.sample(1. / 60., &mut monitor);
             if i == 239 || i == 479 {
                 let mood = snapshot.mood.unwrap();
                 assert_eq!(mood.brightness >= 0.48, i == 479, "{mood:?}");

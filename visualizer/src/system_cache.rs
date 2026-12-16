@@ -1,9 +1,12 @@
 //! Loopback has no track id or transport clock. Confirm a position from
 //! the sound itself, then verify every block before using its snapshot.
+mod background;
+use background::Background;
 use metil::{
     Analyzer, Onset, Reader, Snapshot,
-    cache::{HOP, Track},
+    cache::{Cue, HOP, Track},
 };
+use std::sync::Arc;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -16,7 +19,7 @@ use tempfile::NamedTempFile;
 const CHUNK: usize = 2048;
 const MIN_RUN: usize = 64;
 const MAX_BLOCKS: usize = 256 * 1024;
-const MAGIC: &[u8; 8] = b"MSYS0002";
+const MAGIC: &[u8; 8] = b"MSYS0003";
 const HEADER: usize = 8 + 4 + 32;
 
 #[derive(Clone, Copy)]
@@ -54,14 +57,34 @@ struct Position {
 struct Segment {
     id: u64,
     path: Option<PathBuf>,
+    prev: u64,
+    next: u64,
     prints: Vec<Print>,
     track: Track,
 }
 
 impl Segment {
+    fn cue(&self, block: usize, background: &mut Option<Background>) -> Cue {
+        if let Some(q) = background.as_mut().and_then(|bg| bg.get(self.id, block)) {
+            return q;
+        }
+        let end = ((block + 1) * HOP - 1) as u64;
+        let s = self.track.at(end).unwrap();
+        Cue {
+            rhythm: s.rhythm,
+            mood: s.mood,
+            buildup: 0.,
+            beat: s
+                .last_beat_frame
+                .filter(|&f| end - f < HOP as u64)
+                .map(|f| (f % HOP as u64) as u16),
+        }
+    }
     fn save(&self, dir: &Path) -> io::Result<PathBuf> {
         fs::create_dir_all(dir)?;
-        let mut prints = Vec::with_capacity(self.prints.len() * 22);
+        let mut prints = Vec::with_capacity(16 + self.prints.len() * 22);
+        prints.extend(self.prev.to_le_bytes());
+        prints.extend(self.next.to_le_bytes());
         for p in &self.prints {
             prints.extend(p.anchor.to_le_bytes());
             prints.extend(p.offset.to_le_bytes());
@@ -89,24 +112,38 @@ impl Segment {
             return None;
         }
         let data = fs::read(&path).ok()?;
-        if data.get(..8)? != MAGIC {
-            return None;
-        }
+        let links = match data.get(..8)? {
+            b"MSYS0002" => 0, // Original fragments carry no continuity information.
+            magic if magic == MAGIC => 16,
+            _ => return None,
+        };
         let n = u32::from_le_bytes(data.get(8..12)?.try_into().ok()?) as usize;
         if !(MIN_RUN..=CHUNK).contains(&n) {
             return None;
         }
-        let raw = data.get(HEADER..HEADER + 22 * n)?;
+        let end = HEADER + links + 22 * n;
+        let raw = data.get(HEADER..end)?;
         let key = blake3::hash(raw);
         if key.as_bytes() != data.get(12..HEADER)? {
             return None;
         }
-        let track = Track::read(&data[HEADER + 22 * n..], key.as_bytes(), rate, channels).ok()?;
+        let track = Track::read(&data[end..], key.as_bytes(), rate, channels).ok()?;
         if track.frames() != (n * HOP) as u64 {
             return None;
         }
         let mut prints = Vec::with_capacity(n);
-        for row in raw.as_chunks::<22>().0 {
+        let (prev, next) = if links == 0 {
+            (0, 0)
+        } else {
+            (
+                u64::from_le_bytes(raw[..8].try_into().ok()?),
+                u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            )
+        };
+        if id == 0 || prev >= id || next >= id {
+            return None;
+        }
+        for row in raw[links..].as_chunks::<22>().0 {
             let p = Print {
                 anchor: u64::from_le_bytes(row[..8].try_into().ok()?),
                 offset: u16::from_le_bytes(row[8..10].try_into().ok()?),
@@ -121,6 +158,8 @@ impl Segment {
         Some(Self {
             id,
             path: Some(path),
+            prev,
+            next,
             prints,
             track,
         })
@@ -129,7 +168,7 @@ impl Segment {
 
 #[derive(Default)]
 struct Library {
-    segments: HashMap<u64, Segment>,
+    segments: HashMap<u64, Arc<Segment>>,
     order: VecDeque<u64>,
     index: HashMap<u64, Vec<(u64, usize)>>,
     blocks: usize,
@@ -147,12 +186,15 @@ impl Library {
         files.sort();
         for path in files {
             if let Some(s) = Segment::load(path, rate, channels) {
-                lib.insert(s);
+                for path in lib.insert(s) {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
         lib
     }
-    fn insert(&mut self, s: Segment) {
+    fn insert(&mut self, s: Segment) -> Vec<PathBuf> {
+        let mut expired = Vec::new();
         while self.blocks + s.prints.len() > MAX_BLOCKS {
             let id = self.order.pop_front().unwrap();
             let old = self.segments.remove(&id).unwrap();
@@ -165,8 +207,8 @@ impl Library {
                     }
                 }
             }
-            if let Some(path) = old.path {
-                let _ = fs::remove_file(path);
+            if let Some(path) = &old.path {
+                expired.push(path.clone());
             }
         }
         self.blocks += s.prints.len();
@@ -176,14 +218,19 @@ impl Library {
             }
         }
         self.order.push_back(s.id);
-        self.segments.insert(s.id, s);
+        self.segments.insert(s.id, Arc::new(s));
+        expired
     }
 }
 
 pub struct StreamCache {
     rate: u32,
     channels: usize,
-    dir: Option<PathBuf>,
+    background: Option<Background>,
+    prev: u64,
+    prefix: u64,
+    matched: usize,
+    pub buildup: f32,
     library: Library,
     analyzer: Analyzer,
     reader: Reader,
@@ -207,8 +254,15 @@ impl StreamCache {
             .as_ref()
             .map(|path| Library::open(path, rate, channels))
             .unwrap_or_default();
+        let background = Background::new(dir, &library)
+            .map_err(|e| eprintln!("Context worker unavailable: {e}"))
+            .ok();
         Ok(Self {
-            dir,
+            background,
+            prev: 0,
+            prefix: 0,
+            matched: 0,
+            buildup: 0.,
             rate,
             channels,
             library,
@@ -228,6 +282,9 @@ impl StreamCache {
         })
     }
     fn commit(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        let next = if self.matched >= 32 { self.prefix } else { 0 };
+        self.prefix = 0;
         if self.live.len() < MIN_RUN {
             self.live.clear();
             self.prints.clear();
@@ -258,25 +315,25 @@ impl StreamCache {
         if self.library.segments.contains_key(&id) {
             return;
         }
-        let mut s = Segment {
+        let segment = Segment {
             id,
             prints,
             track,
             path: None,
+            prev,
+            next,
         };
-        if let Some(dir) = &self.dir {
-            match s.save(dir) {
-                Ok(path) => s.path = Some(path),
-                Err(err) => {
-                    eprintln!("System cache switched to memory only: {err}");
-                    self.dir = None;
-                }
-            }
+        self.library.insert(segment);
+        if let Some(bg) = &mut self.background {
+            bg.submit(&self.library);
         }
-        self.library.insert(s);
+        self.prev = id;
     }
     pub fn gap(&mut self) {
         self.commit();
+        self.prev = 0;
+        self.matched = 0;
+        self.buildup = 0.;
         self.cursor = None;
         self.history.fill(0.);
         self.seen = 0;
@@ -367,20 +424,22 @@ impl StreamCache {
     }
 
     pub fn process(&mut self, pcm: &[f32]) -> (Snapshot, bool) {
-        let energy = pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32;
-        let rms = energy.sqrt();
-        if !rms.is_finite() {
-            self.gap();
+        self.buildup = 0.;
+        let pause = (self.rate as usize).div_ceil(12 * HOP);
+        if self.silent >= pause && pcm.iter().all(|x| x.abs() < 0.00001) {
             return (Snapshot::default(), false);
         }
-        if rms < 0.00001 {
-            let pause = (self.rate as usize).div_ceil(12 * HOP);
+        let Ok(mut snapshot) = self.analyzer.process(pcm, self.first) else {
+            self.gap();
+            return (Snapshot::default(), false);
+        };
+        let mut events = [Onset::default(); 2];
+        let (_, n) = self.reader.read(&mut events);
+        if snapshot.rms < 0.00001 {
             self.silent += 1;
-            if self.silent == pause {
+            if self.silent >= pause {
                 self.gap();
                 self.silent = pause;
-            }
-            if self.silent >= pause {
                 return (Snapshot::default(), false);
             }
         } else {
@@ -390,68 +449,84 @@ impl StreamCache {
         self.seen += 1;
         let mut next = self.cursor.and_then(|mut c| {
             c.block += 1;
-            // Only follow a neighbouring file if the audio continues to match.
-            if c.block == CHUNK {
-                let i = self.library.order.iter().position(|&id| id == c.segment)?;
-                c.segment = *self.library.order.get(i + 1)?;
+            let old = &self.library.segments[&c.segment];
+            if c.block == old.prints.len() {
+                let mut links = self
+                    .library
+                    .segments
+                    .values()
+                    .filter(|s| s.prev == old.id || old.next == s.id);
+                let successor = links.next()?;
+                if links.next().is_some() {
+                    return None;
+                }
+                c.segment = successor.id;
                 c.block = 0;
             }
             self.matches(&self.library.segments[&c.segment].prints, c, 0)
                 .then_some(c)
         });
-        if self.cursor.is_some() && next.is_none() {
-            self.reset();
-        }
         if next.is_none() {
+            if let Some(old) = self.cursor {
+                // A replay that reached the known end can extend that timeline.
+                // Losing a match in the middle (seek, notification) cannot.
+                let tail = old.block + 1 == self.library.segments[&old.segment].prints.len()
+                    && self.matched >= 32;
+                if self.prefix != 0 {
+                    self.commit();
+                }
+                self.prev = if tail { old.segment } else { 0 };
+            }
+            self.matched = 0;
             if self.pending_match(print) {
                 self.commit();
             }
             next = self.locate(print);
-            if next.is_some() {
-                self.commit();
-                next = next.filter(|c| self.library.segments.contains_key(&c.segment));
-                self.reset();
+            if let Some(c) = next {
+                // Remove the recognition window already present at the start
+                // of the known suffix. Wait for sustained overlap before linking.
+                if c.block <= 12 && self.live.len() >= MIN_RUN + c.block && self.prev != c.segment {
+                    self.live.truncate(self.live.len() - c.block);
+                    self.prints.truncate(self.live.len());
+                    let end = self.live.last().unwrap().end_frame.unwrap();
+                    self.attacks.retain(|a| a.frame < end);
+                    self.prefix = c.segment;
+                } else {
+                    self.commit();
+                    self.prev = 0;
+                }
             }
         }
+        if next.is_some() {
+            self.matched += 1;
+            if self.matched == 32 && self.prefix != 0 {
+                self.commit();
+                self.prev = 0;
+            }
+            next = next.filter(|c| self.library.segments.contains_key(&c.segment));
+        }
         self.cursor = next;
-        let mut snapshot = if let Some(c) = next {
-            let s = &self.library.segments[&c.segment];
-            let frame = ((c.block + 1) * HOP - 1) as u64;
-            let mut snap = s.track.at(frame).unwrap();
-            let end = self.history.len() - c.lag;
-            let gain = mono_rms(&self.history[end - HOP..end]) / s.prints[c.block].rms;
-            for band in &mut snap.spectrum {
-                *band *= gain;
-            }
-            snap.bass *= gain;
-            snap.mid *= gain;
-            snap.high *= gain;
-            snap.rms = rms;
-            snap.energy = energy;
-            snap.peak = pcm.iter().fold(0_f32, |peak, x| peak.max(x.abs()));
-            snap.attack *= gain;
-            if snap.last_beat_frame.is_some_and(|b| frame - b < HOP as u64) {
-                self.beats += 1;
-                self.last_beat = snap.last_beat_frame.map(|b| self.first + b % HOP as u64);
-            }
-            snap.last_beat_frame = self.last_beat;
-            snap
-        } else {
-            let Ok(s) = self.analyzer.process(pcm, self.first) else {
-                self.gap();
-                return (Snapshot::default(), false);
-            };
-            let mut events = [Onset::default(); 2];
-            let (_, n) = self.reader.read(&mut events);
+        let event = self.resolve(&mut snapshot, next);
+        if next.is_none() {
             self.attacks.extend_from_slice(&events[..n]);
-            self.live.push(s);
+            self.live.push(snapshot);
             self.prints.push(print);
             if self.live.len() == CHUNK {
                 self.commit();
             }
-            self.beats = s.beat_count;
-            s
-        };
+        }
+        // Both clocks are continuous across cache acquisition/loss. Suppress
+        // double flashes when two estimators disagree near the handover.
+        if let Some(f) = event
+            && self.silent == 0
+            && self
+                .last_beat
+                .is_none_or(|last| f >= last + self.rate as u64 / 5)
+        {
+            self.beats += 1;
+            self.last_beat = Some(f);
+        }
+        snapshot.last_beat_frame = self.last_beat;
         self.first += HOP as u64;
         snapshot.generation = self.generation;
         snapshot.beat_count = self.beats;
@@ -460,6 +535,78 @@ impl StreamCache {
             return (Snapshot::default(), false);
         }
         (snapshot, next.is_some())
+    }
+
+    // Keep levels, spectrum and attacks from live PCM. All event timestamps
+    // returned here are in the live generation, including after a seek.
+    fn resolve(&mut self, snapshot: &mut Snapshot, next: Option<Position>) -> Option<u64> {
+        let mut event = snapshot.last_beat_frame.filter(|&f| f >= self.first);
+        if let Some(c) = next {
+            let segment = &self.library.segments[&c.segment];
+            let cue = segment.cue(c.block, &mut self.background);
+            let mut rhythm = cue.rhythm;
+            // Recognition itself takes several packets. Reconcile only the
+            // recent edge, not the whole beat counter before a seek.
+            let mut pending = None;
+            if self.matched <= 8 {
+                for back in 1..=c.block.min(self.matched + 3).min(8) {
+                    let block = c.block - back;
+                    let previous = segment.cue(block, &mut self.background);
+                    if let Some(b) = previous.beat {
+                        let age = back * HOP + c.lag - b as usize;
+                        pending = self.first.checked_sub(age as u64);
+                        if rhythm.is_none() && pending.is_some() {
+                            rhythm = previous.rhythm.map(|mut r| {
+                                r.phase = (r.phase
+                                    + (back * HOP) as f32 * r.bpm / (60. * self.rate as f32))
+                                    .fract();
+                                r
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+            self.buildup = cue.buildup;
+            if let Some(m) = cue.mood {
+                snapshot.mood = Some(snapshot.mood.map_or(m, |live| metil::Mood {
+                    brightness: 0.7 * m.brightness + 0.3 * live.brightness,
+                    intensity: 0.7 * m.intensity + 0.3 * live.intensity,
+                }));
+            }
+            // A verified timeline owns both phase and events. The old live
+            // confidence can dip for a single block precisely on a cached beat.
+            if let Some(mut r) = rhythm {
+                r.phase = (r.phase + c.lag as f32 * r.bpm / (60. * self.rate as f32)).fract();
+                snapshot.rhythm = Some(r);
+                let offset = cue.beat;
+                // The incoming block ends lag frames later than the
+                // aligned block. Include early beats of the following block.
+                let following = if c.lag > 0 && c.block + 1 < segment.prints.len() {
+                    segment
+                        .cue(c.block + 1, &mut self.background)
+                        .beat
+                        .filter(|&b| (b as usize) < c.lag)
+                        .map(|b| HOP + b as usize)
+                } else {
+                    None
+                };
+                event = offset
+                    .map(usize::from)
+                    .filter(|&b| b >= c.lag)
+                    .or(following)
+                    .map(|b| self.first + (b - c.lag) as u64);
+                if c.block == 0
+                    && let Some(b) = offset
+                    && (b as usize) < c.lag
+                {
+                    // The preceding segment could not look into this one yet.
+                    event = self.first.checked_sub((c.lag - b as usize) as u64);
+                }
+                event = event.or(pending);
+            }
+        }
+        event
     }
 }
 
@@ -485,6 +632,78 @@ mod tests {
             .iter()
             .filter(|b| cache.process(&b[..]).1)
             .count()
+    }
+    #[test]
+    fn a_confidence_dip_on_the_beat_cannot_switch_the_clock() {
+        let mut c = StreamCache::open(None, 48000, 1).unwrap();
+        let rhythm = metil::Rhythm {
+            bpm: 155.,
+            phase: 0.,
+            confidence: 0.44,
+        };
+        let beat = Snapshot {
+            rhythm: Some(rhythm),
+            last_beat_frame: Some(255),
+            beat_count: 1,
+            end_frame: Some(256),
+            ..Default::default()
+        };
+        let track = Track::from_blocks(vec![beat], vec![], 48000, 1).unwrap();
+        c.library.insert(Segment {
+            id: 1,
+            path: None,
+            prev: 0,
+            next: 0,
+            prints: vec![],
+            track,
+        });
+        let mut live = Snapshot {
+            rhythm: Some(metil::Rhythm {
+                confidence: 0.9,
+                phase: 0.58,
+                ..rhythm
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.resolve(
+                &mut live,
+                Some(Position {
+                    segment: 1,
+                    ..Default::default()
+                })
+            ),
+            Some(255)
+        );
+        assert_eq!(live.rhythm, Some(rhythm));
+    }
+
+    #[test]
+    fn replay_recovers_lock_history_including_first_packet() {
+        let mut pcm = signal(927, 454);
+        for x in &mut pcm {
+            *x *= 0.002;
+        }
+        for i in 0..5 {
+            pcm[i * 24000 + 32] = 1.;
+        }
+        let mut c = StreamCache::open(None, 48000, 1).unwrap();
+        feed(&mut c, &pcm);
+        assert!(c.beats < 5);
+        c.gap();
+        let mut pulses = vec![];
+        for (i, block) in pcm.as_chunks::<HOP>().0.iter().enumerate() {
+            let (s, hit) = c.process(block);
+            if s.beat_count > pulses.len() as u64 {
+                assert!(hit && s.rhythm.is_some());
+                pulses.push((i * HOP, s.last_beat_frame.unwrap() as usize));
+            }
+        }
+        assert_eq!(pulses.len(), 5, "{pulses:?}");
+        for (i, (arrival, stamp)) in pulses.into_iter().enumerate() {
+            assert!(arrival.abs_diff(i * 24000) < 1800);
+            assert!(stamp.abs_diff(i * 24000) < 800);
+        }
     }
     #[test]
     fn continuous_switch_and_notification_in_memory() {
@@ -547,12 +766,89 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_replays_join_both_ends_and_survive_restart() {
+        let dir = tempdir().unwrap();
+        let pcm = signal(347, 720);
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        feed(&mut c, &pcm[200 * HOP..450 * HOP]);
+        c.gap();
+        let center = c.library.order[0];
+        assert!(feed(&mut c, &pcm[300 * HOP..]) > 140);
+        c.gap();
+        assert!(feed(&mut c, &pcm[..380 * HOP]) > 170);
+        c.gap();
+        drop(c);
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        assert_eq!(c.library.blocks, 720);
+        assert_eq!(c.library.order.len(), 3);
+        assert_eq!(c.library.segments[&c.library.order[1]].prev, center);
+        assert_eq!(c.library.segments[&c.library.order[2]].next, center);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while c.background.as_mut().unwrap().get(center, 0).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(feed(&mut c, &pcm) > 710);
+    }
+
+    #[test]
+    fn cached_and_uncached_pcm_have_identical_live_features() {
+        let pcm = signal(234, 300);
+        let mut c = StreamCache::open(None, 48000, 1).unwrap();
+        feed(&mut c, &pcm);
+        c.gap();
+        let (mut live, _reader) = Analyzer::new(48000, 1, HOP).unwrap();
+        let mut hits = 0;
+        let mut previous = 0;
+        for (i, block) in pcm.as_chunks::<HOP>().0.iter().enumerate() {
+            let mut actual = block.to_vec();
+            if (150..156).contains(&i) {
+                actual.fill(0.7);
+            }
+            let expected = live.process(&actual, (i * HOP) as u64).unwrap();
+            let (s, hit) = c.process(&actual);
+            hits += usize::from(hit);
+            assert_eq!(s.end_frame, expected.end_frame);
+            assert_eq!(s.generation, 1);
+            assert_eq!(s.spectrum, expected.spectrum);
+            assert_eq!(s.peak, expected.peak);
+            assert_eq!(s.attack, expected.attack);
+            assert!(s.beat_count >= previous);
+            previous = s.beat_count;
+        }
+        assert!(hits > 280);
+    }
+
+    #[test]
+    fn legacy_record_loads_without_guessing_neighbors() {
+        let dir = tempdir().unwrap();
+        let pcm = signal(943, 150);
+        let mut c = StreamCache::open(None, 48000, 1).unwrap();
+        feed(&mut c, &pcm);
+        c.gap();
+        let segment = &c.library.segments[&c.library.order[0]];
+        let path = segment.save(dir.path()).unwrap();
+        let data = fs::read(&path).unwrap();
+        let raw = &data[HEADER + 16..HEADER + 16 + 22 * 150];
+        let key = blake3::hash(raw);
+        let mut legacy = b"MSYS0002".to_vec();
+        legacy.extend(150u32.to_le_bytes());
+        legacy.extend(key.as_bytes());
+        legacy.extend(raw);
+        segment.track.write(key.as_bytes(), &mut legacy).unwrap();
+        fs::write(path, legacy).unwrap();
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        assert!(feed(&mut c, &pcm) > 140);
+    }
+
+    #[test]
     fn corrupted_chunk_is_ignored() {
         let dir = tempdir().unwrap();
         let a = signal(111, 130);
         let mut c = StreamCache::open(Some(dir.path().into()), 44100, 1).unwrap();
         feed(&mut c, &a);
         c.gap();
+        drop(c);
         let path = fs::read_dir(dir.path())
             .unwrap()
             .next()
@@ -587,8 +883,11 @@ mod tests {
         for offset in [0, 45 * 48000 + 73, 12 * 48000 + 183, 98 * 48000 + 1] {
             let mut hits = 0;
             let mut total = 0;
+            let mut early = Vec::new();
             let mut beats = 0;
-            let mut last = (0, 0);
+            let mut bpms = Vec::new();
+            let mut previews = 0;
+            let mut last = (c.generation, c.beats);
             for chunk in pcm[offset * 2..]
                 .as_chunks::<512>()
                 .0
@@ -596,16 +895,33 @@ mod tests {
                 .take(if offset == 0 { usize::MAX } else { 3000 })
             {
                 let (s, hit) = c.process(chunk);
+                if let Some(r) = s.rhythm {
+                    bpms.push(r.bpm);
+                }
+                if c.buildup > 0. {
+                    previews += 1;
+                }
                 if hit {
                     hits += 1;
                 }
                 if s.beat_count > 0 && last != (s.generation, s.beat_count) {
+                    if total < 560 {
+                        early.push(total);
+                    }
                     beats += 1;
                 }
-                last = (s.generation, s.beat_count);
+                if s.end_frame.is_some() {
+                    last = (s.generation, s.beat_count);
+                }
                 total += 1;
             }
-            println!("offset {offset} {hits}/{total} hits, {beats} beats");
+            println!("opening events {early:?}");
+            bpms.sort_by(f32::total_cmp);
+            let median = bpms[bpms.len() / 2];
+            let half = bpms.iter().filter(|&&b| b < 90.).count();
+            println!(
+                "offset {offset} {hits}/{total} hits, {beats} beats, median {median:.2} BPM, below 90: {half}, buildup blocks {previews}"
+            );
             assert!(hits * 100 > total * 95);
         }
     }

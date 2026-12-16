@@ -5,7 +5,7 @@ cbuffer Audio : register(b0) {
     float4 bands[8];
     float brightness, intensity, beat, phase;
     float spark_time, surge;
-    float2 padding;
+    float buildup, impact;
 };
 
 float4 vertex(uint id : SV_VertexID) : SV_POSITION {
@@ -31,16 +31,36 @@ float3 palette(float x) {
     return lerp(tint,high,smoothstep(0.46,1,x));
 }
 
+float3 beatVignette(float2 uv) {
+    // Hold the rim for about 50 ms, then clear it before the next fast beat.
+    float flash = smoothstep(0.12, 0.70, pulse);
+    if (flash <= 0) return 0;
+
+    // Rounded inner edge in device pixels, with matching widths on all sides.
+    float unit = max(0.72, min(resolution.x, resolution.y) / 500.0);
+    float2 inset = min(uv, 1.0-uv) * resolution / unit;
+    float2 q = 9.0 - inset;
+    float d = max(0.0, 9.0 - length(max(q, 0.0)) - min(max(q.x,q.y),0.0));
+    float diagonal = pow(abs(uv.x-uv.y), 2.0);
+    float weight = 0.30 + 0.85 * diagonal;
+    float width = lerp(0.48, 1.0, beat * impact);
+
+    float3 tint = palette(uv.x);
+    float3 core = lerp(tint, 1.0, 0.38);
+    float rim = exp(-d / 2.5);
+    float glow = exp(-d / (15.0 * width));
+    float wash = exp(-d / (71.0 * width));
+    return flash * weight * (core * 0.80 * rim
+         + tint * (0.55 * glow + 0.34 * wash) * impact);
+}
+
 float4 pixel(float4 pos : SV_POSITION) : SV_TARGET {
     float2 uv = pos.xy / resolution;
     float2 p = float2((uv.x-0.045)/0.91, 0.61 - uv.y);
     float3 tint = palette(p.x);
-    float3 col = 0;
-    // Both the sharp flash and travelling halo follow the beat grid.
+    float3 col = beatVignette(uv);
     float radius = length(float2((uv.x-0.5)*resolution.x/resolution.y,p.y));
-    float ring = abs(radius - (0.06 + 0.72*phase));
     col += tint * (0.05+0.12*intensity) * exp(-radius*3);
-    col += tint * beat * (0.65*exp(-ring*150)+0.32*exp(-ring*15)+0.38*exp(-radius*6));
     if (p.x<0 || p.x>=1) return float4(col,0);
     float bin = p.x*32;
     float energy = amplitude(int(bin));

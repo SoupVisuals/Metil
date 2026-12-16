@@ -12,7 +12,7 @@ float2 sparkPath(float age, float3 c, float aspect) {
     x+=sin(age*15+c.z*tau)*0.016*age*age;
     float y=-0.62+1.37*age*(0.6+0.4*age);
     x-=sin(y*4+spark_time*0.8)*0.012;
-    return float2(x,y);
+    return float2(x*(1-0.45*buildup),y);
 }
 
 Ribbon streaks(uint vertexId:SV_VertexID, uint id:SV_InstanceID) {
@@ -40,7 +40,7 @@ Ribbon streaks(uint vertexId:SV_VertexID, uint id:SV_InstanceID) {
     Ribbon o;
     o.pos=float4(2*p.x/aspect,2*p.y,0,1);
     o.local=float2(s,side*extent);
-    float activity=0.10+0.72*intensity+0.55*surge;
+    float activity=0.10+0.72*intensity+0.55*surge+0.36*buildup;
     o.material=float3(scale,c.z,fade*(1-0.65*depth)*activity);
     return o;
 }

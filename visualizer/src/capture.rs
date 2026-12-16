@@ -19,9 +19,11 @@ struct Packet {
 pub struct Capture {
     stream: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
-    output: triple_buffer::Output<(Snapshot, bool)>,
+    output: triple_buffer::Output<(Snapshot, bool, f32)>,
     pub failed: Arc<AtomicBool>,
+    pub timings: rtrb::Consumer<f32>,
     pub cached: bool,
+    pub buildup: f32,
     pub rate: u32,
 }
 
@@ -47,7 +49,9 @@ impl Capture {
             });
         let mut cache = StreamCache::open(dir, rate, channels)?;
         let (mut sender, mut receiver) = rtrb::RingBuffer::<Packet>::new(128);
-        let (mut publisher, output) = triple_buffer::triple_buffer(&(Snapshot::default(), false));
+        let (mut measurements, timings) = rtrb::RingBuffer::new(512);
+        let (mut publisher, output) =
+            triple_buffer::triple_buffer(&(Snapshot::default(), false, 0.));
         let failed = Arc::new(AtomicBool::new(false));
         let error = failed.clone();
         let xrun = Arc::new(AtomicBool::new(false));
@@ -96,14 +100,18 @@ impl Capture {
                         if packet.gap {
                             cache.gap();
                         }
-                        publisher.write(cache.process(&packet.pcm[..HOP * channels]));
+                        let start = Instant::now();
+                        let (snapshot, hit) = cache.process(&packet.pcm[..HOP * channels]);
+                        // Dropping diagnostics must never stall the capture worker.
+                        let _ = measurements.push(start.elapsed().as_secs_f32() * 1e6);
+                        publisher.write((snapshot, hit, cache.buildup));
                         active = Some(Instant::now());
                     } else if receiver.is_abandoned() {
                         cache.gap();
                         break;
                     } else {
                         if active.is_some_and(|t| t.elapsed() > timeout) {
-                            publisher.write((Snapshot::default(), false));
+                            publisher.write((Snapshot::default(), false, 0.));
                             cache.gap();
                             active = None;
                         }
@@ -116,13 +124,16 @@ impl Capture {
             worker: Some(worker),
             output,
             failed,
+            timings,
             cached: false,
+            buildup: 0.,
             rate,
         })
     }
 
     pub fn sample(&mut self) -> Snapshot {
-        let (snapshot, cached) = *self.output.read();
+        let (snapshot, cached, buildup) = *self.output.read();
+        self.buildup = buildup;
         self.cached = cached;
         snapshot
     }
