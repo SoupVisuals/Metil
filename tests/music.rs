@@ -181,3 +181,56 @@ fn fast_eighth_notes_do_not_lock_to_every_third_hit() {
         }
     }
 }
+
+#[test]
+fn accented_rolls_preserve_the_main_pulse() {
+    // Start in a roll, or play a fill over an already established tempo.
+    for (rate, bpm, division, start) in [
+        (48000, 80, 4, 10),
+        (44100, 90, 8, 10),
+        (48000, 80, 6, 10),
+        (44100, 80, 4, 0),
+        (48000, 155, 3, 0),
+        (44100, 120, 6, 0),
+        (48000, 175, 8, 0),
+    ] {
+        let step = rate as f64 * 60. / bpm as f64;
+        let mut pcm = vec![0.; (step * 24.) as usize];
+        for i in 0..24 {
+            let count = if (start..start + 8).contains(&i) {
+                division
+            } else {
+                1
+            };
+            for j in 0..count {
+                let pos = ((i as f64 + j as f64 / count as f64) * step).round() as usize;
+                pcm[pos] = if j == 0 { 1. } else { 0.38 };
+            }
+        }
+        let (mut audio, _) = Analyzer::new(rate, 1, 256).unwrap();
+        let mut last = None;
+        for (i, block) in pcm.chunks(256).enumerate() {
+            let snap = audio.process(block, (i * 256) as u64).unwrap();
+            if ((i * 256) as f64) < step * 5. {
+                continue;
+            }
+            let r = snap
+                .rhythm
+                .unwrap_or_else(|| panic!("lost {bpm}/{division} at {i}"));
+            assert!(
+                (r.bpm - bpm as f32).abs() < 2.,
+                "{bpm}/{division} at {i}: {r:?}"
+            );
+            let beat = snap.last_beat_frame.unwrap() as f64;
+            if let Some(prev) = last.replace(beat)
+                && beat != prev
+            {
+                assert!(
+                    (beat - prev - step).abs() < 0.04 * step,
+                    "{bpm}/{division} {prev} -> {beat}"
+                );
+            }
+        }
+        assert!(last.unwrap() > step * 22.);
+    }
+}

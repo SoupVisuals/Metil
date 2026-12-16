@@ -110,6 +110,12 @@ pub(crate) struct Tracker {
     previous_period: f32,
 }
 
+enum Roll {
+    Undetermined,
+    Waiting,
+    Downbeat(f32),
+}
+
 impl Tracker {
     pub fn new(rate: u32) -> Self {
         Self {
@@ -125,9 +131,90 @@ impl Tracker {
         };
     }
 
+    // A regular roll can support several grids. Use repeated accents
+    // to locate the downbeats before scoring every subdivision as a beat.
+    fn roll(&self) -> Roll {
+        if self.len < 6 {
+            return Roll::Undetermined;
+        }
+        // Merge neighboring click and treble detections just for the roll.
+        let mut ages = [0u16; 24];
+        let mut accents = [0f32; 24];
+        let mut run = 0;
+        let mut peak = 0_f32;
+        let mut last = 0;
+        for i in 0..self.len {
+            let age = self.ages[i];
+            if age - last <= 4 {
+                continue;
+            }
+            if run > 0 && ((age - last) as f32 - last as f32 / run as f32).abs() > self.rate * 0.010
+            {
+                break;
+            }
+            ages[run] = age;
+            accents[run] = self.accents[i];
+            peak = peak.max(accents[run]);
+            last = age;
+            run += 1;
+            if run == ages.len() {
+                break;
+            }
+        }
+        let spacing = last as f32 / run.max(1) as f32;
+        if spacing > self.rate * 0.28 || run < 6 || peak < 0.08 {
+            return Roll::Undetermined;
+        }
+        let strong = |i: usize| accents[i] >= peak * 0.78;
+        if !(0..run).any(|i| accents[i] < peak * 0.70) {
+            return Roll::Undetermined;
+        }
+        for n in 2..=8 {
+            if run < 3 * n {
+                break;
+            }
+            let period = ages[3 * n - 1] as f32 / 3.;
+            if !(self.rate / 3.05..=self.rate * 1.01).contains(&period) {
+                continue;
+            }
+            let phase = (0..n).find(|&i| strong(i) && strong(i + n) && strong(i + 2 * n));
+            if let Some(p) = phase
+                && (0..3 * n).all(|i| strong(i) == (i % n == p))
+            {
+                return if p == n - 1 {
+                    Roll::Downbeat(period)
+                } else {
+                    Roll::Waiting
+                };
+            }
+        }
+        // Wait only if accents already form a plausible repeating pattern.
+        // Uneven loudness on an ordinary offbeat must not delay acquisition.
+        let quietest = accents[..run].iter().copied().fold(peak, f32::min);
+        let phase = (0..run).find(|&i| strong(i)).unwrap();
+        if (0..run).any(|i| !strong(i) && accents[i] > (peak * 0.70).min(quietest * 1.35)) {
+            return Roll::Undetermined;
+        }
+        if (3..=8).any(|n| {
+            run < 3 * n
+                && phase < n
+                && spacing * n as f32 <= self.rate * 1.01
+                && (0..run).all(|i| strong(i) == (i % n == phase))
+        }) {
+            Roll::Waiting
+        } else {
+            Roll::Undetermined
+        }
+    }
+
     // Score a grid by its occupied slots, favouring repeated evidence
     // across a longer span over a short coincidence of three attacks.
     fn candidate(&self) -> Option<(f32, f32)> {
+        match self.roll() {
+            Roll::Downbeat(period) => return Some((period, 0.85)),
+            Roll::Waiting => return None,
+            Roll::Undetermined => {}
+        }
         let mut best = None;
         let mut score = 0.;
         for &age in &self.ages[..self.len] {
@@ -308,6 +395,19 @@ impl Tracker {
     }
 
     fn has_midpoints(&self) -> bool {
+        // A fill with several additional notes per beat also hits all
+        // midpoints. Doubling requires a predominantly binary pattern.
+        let extras = self.ages[..self.len]
+            .iter()
+            .take_while(|&&age| (age as f32) < self.period * 3.0)
+            .filter(|&&age| {
+                let half = 2. * age as f32 / self.period;
+                (half - half.round()).abs() > 0.15
+            })
+            .count();
+        if extras >= 4 {
+            return false;
+        }
         (0..4)
             .filter(|&i| {
                 let midpoint = (i as f32 + 0.5) * self.period;
