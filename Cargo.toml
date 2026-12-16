@@ -1,0 +1,20 @@
+[package]
+name = "metil"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "metil-bench"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { version = "1", optional = true }
+realfft = "3"
+rtrb = "0.3"
+triple_buffer = "8"
+
+[features]
+cache = ["dep:blake3"]

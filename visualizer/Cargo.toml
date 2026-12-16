@@ -1,0 +1,31 @@
+[package]
+name = "metil-visualizer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+metil = { path = "..", features = ["cache"] }
+blake3 = "1"
+tempfile = "3"
+bytemuck = "1"
+rtrb = "0.3"
+triple_buffer = "8"
+anyhow = "1"
+cpal = "0.18"
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = [
+    "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging",
+] }
+
+# Keep offline analysis responsive in the default GPUI development build.
+[profile.dev.package.metil]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
