@@ -1,4 +1,7 @@
-use crate::system_cache::StreamCache;
+use crate::{
+    mood::{Emotion, Live},
+    system_cache::StreamCache,
+};
 use anyhow::{Context, Result, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use metil::{Snapshot, cache::HOP};
@@ -19,7 +22,8 @@ struct Packet {
 pub struct Capture {
     stream: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
-    output: triple_buffer::Output<(Snapshot, bool, f32)>,
+    output: triple_buffer::Output<(Snapshot, bool, f32, Option<Emotion>)>,
+    pub emotion: Option<Emotion>,
     pub failed: Arc<AtomicBool>,
     pub timings: rtrb::Consumer<f32>,
     pub cached: bool,
@@ -51,7 +55,7 @@ impl Capture {
         let (mut sender, mut receiver) = rtrb::RingBuffer::<Packet>::new(128);
         let (mut measurements, timings) = rtrb::RingBuffer::new(512);
         let (mut publisher, output) =
-            triple_buffer::triple_buffer(&(Snapshot::default(), false, 0.));
+            triple_buffer::triple_buffer(&(Snapshot::default(), false, 0., None));
         let failed = Arc::new(AtomicBool::new(false));
         let error = failed.clone();
         let xrun = Arc::new(AtomicBool::new(false));
@@ -94,6 +98,8 @@ impl Capture {
         let worker = thread::Builder::new()
             .name("metil-loopback".into())
             .spawn(move || {
+                let mut mood = Live::open(rate);
+                let mut generation = None;
                 let mut active = None::<Instant>;
                 loop {
                     if let Ok(packet) = receiver.pop() {
@@ -104,14 +110,22 @@ impl Capture {
                         let (snapshot, hit) = cache.process(&packet.pcm[..HOP * channels]);
                         // Dropping diagnostics must never stall the capture worker.
                         let _ = measurements.push(start.elapsed().as_secs_f32() * 1e6);
-                        publisher.write((snapshot, hit, cache.buildup));
+                        let emotion = mood.as_mut().and_then(|model| {
+                            snapshot.end_frame?;
+                            if packet.gap || generation != Some(snapshot.generation) {
+                                model.reset();
+                                generation = Some(snapshot.generation);
+                            }
+                            model.feed(&packet.pcm[..HOP * channels], channels)
+                        });
+                        publisher.write((snapshot, hit, cache.buildup, emotion));
                         active = Some(Instant::now());
                     } else if receiver.is_abandoned() {
                         cache.gap();
                         break;
                     } else {
                         if active.is_some_and(|t| t.elapsed() > timeout) {
-                            publisher.write((Snapshot::default(), false, 0.));
+                            publisher.write((Snapshot::default(), false, 0., None));
                             cache.gap();
                             active = None;
                         }
@@ -121,6 +135,7 @@ impl Capture {
             })?;
         Ok(Self {
             stream: Some(stream),
+            emotion: None,
             worker: Some(worker),
             output,
             failed,
@@ -132,7 +147,8 @@ impl Capture {
     }
 
     pub fn sample(&mut self) -> Snapshot {
-        let (snapshot, cached, buildup) = *self.output.read();
+        let (snapshot, cached, buildup, emotion) = *self.output.read();
+        self.emotion = emotion;
         self.buildup = buildup;
         self.cached = cached;
         snapshot

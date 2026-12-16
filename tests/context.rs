@@ -5,6 +5,74 @@ use metil::{
 };
 const RATE: usize = 48000;
 const STEP: usize = 75; // 150 BPM
+
+#[test]
+#[ignore = "requires ffmpeg and music/Careful Now.mp3"]
+fn careful_now() {
+    for rate in [44100u32, 48000] {
+        let decoded = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-i",
+                "music/Careful Now.mp3",
+                "-ar",
+                &rate.to_string(),
+                "-ac",
+                "2",
+                "-f",
+                "f32le",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let pcm: Vec<_> = decoded
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let (mut live, _) = metil::Analyzer::new(rate, 2, 256).unwrap();
+        let mut track = Track::analyze(&pcm, rate, 2).unwrap();
+        track.refine_context().unwrap();
+        let mut correct = [0usize; 2];
+        let mut last = [None; 2];
+        for (i, block) in pcm.chunks(512).enumerate() {
+            let s = live.process(block, (i * 256) as u64).unwrap();
+            let cached = track.at(s.end_frame.unwrap() - 1).unwrap();
+            for (j, snap) in [s, cached].iter().enumerate() {
+                if snap.rhythm.is_some_and(|r| (r.bpm - 105.).abs() < 2.) {
+                    correct[j] += 1;
+                }
+                let Some(frame) = snap.last_beat_frame else {
+                    continue;
+                };
+                let t = frame as f64 / rate as f64;
+                if let Some(prev) = last[j].replace(t) {
+                    if t != prev && !(50.0..55.0).contains(&t) {
+                        assert!(
+                            (0.5..0.65).contains(&(t - prev)),
+                            "rate {rate}, path {j}, {prev} to {t}"
+                        );
+                    }
+                } else {
+                    assert!(t < [3.0, 0.1][j]);
+                }
+                assert!(!(51.9..52.2).contains(&t));
+            }
+        }
+        let total = pcm.chunks(512).len();
+        assert!(correct[0] * 100 > total * 90 && correct[1] * 100 > total * 98);
+        assert!(last.iter().all(|t| t.is_some_and(|end| end > 133.)));
+    }
+}
+
 fn fragment(range: std::ops::Range<usize>, half: bool, kicks: bool, quiet: bool) -> Track {
     let mut last = None;
     let blocks = range
@@ -67,7 +135,7 @@ fn future_energy_cue_precedes_change() {
 fn repair_missing_beats_only_between_agreeing_runs() {
     let first = fragment(0..STEP * 6, false, true, false);
     let last = fragment(STEP * 8..STEP * 14, false, true, false);
-    for rms in [0., 0.1] {
+    for (rms, expected) in [(0., false), (0.002, false), (0.1, true)] {
         let blocks = (0..STEP * 2)
             .map(|i| Snapshot {
                 end_frame: Some(((i + 1) * HOP) as u64),
@@ -77,8 +145,8 @@ fn repair_missing_beats_only_between_agreeing_runs() {
             .collect();
         let middle = Track::from_blocks(blocks, vec![], RATE as u32, 1).unwrap();
         let cues = analyze_context(&[&first, &middle, &last]).unwrap();
-        assert_eq!(cues[STEP * 6].beat.is_some(), rms > 0.);
-        assert_eq!(cues[STEP * 7].beat.is_some(), rms > 0.);
+        assert_eq!(cues[STEP * 6].beat.is_some(), expected);
+        assert_eq!(cues[STEP * 7].beat.is_some(), expected);
         assert!(
             analyze_context(&[&first, &middle]).unwrap()[STEP * 6]
                 .beat

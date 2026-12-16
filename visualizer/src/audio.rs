@@ -37,6 +37,13 @@ impl Source {
             input: Input::System(capture),
         })
     }
+    pub fn emotion(&self) -> Option<crate::mood::Emotion> {
+        match &self.input {
+            Input::Local(p) => p.emotion,
+            Input::System(c) => c.emotion,
+            Input::Demo { .. } => None,
+        }
+    }
     pub fn buildup(&self) -> f32 {
         match &self.input {
             Input::Local(p) => p.buildup,

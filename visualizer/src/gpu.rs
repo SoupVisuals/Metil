@@ -28,20 +28,21 @@ pub struct Uniforms {
     pub surge: f32,
     pub buildup: f32,
     pub impact: f32,
+    pub gradient: [[f32; 4]; 2],
+    pub low: [f32; 4],
 }
-const _: () = assert!(size_of::<Uniforms>() == 11 * 16);
+const _: () = assert!(size_of::<Uniforms>() == 14 * 16);
 
 impl Uniforms {
     /// Integrate the exponential speed envelope, keeping the path continuous
     /// across beats and independent of the number of rendered frames.
-    pub fn advance_sparks(&mut self, dt: f32, beat: bool) {
-        const DECAY: f32 = 0.105;
+    pub fn advance_sparks(&mut self, dt: f32, beat: bool, decay: f32) {
         if beat {
-            self.surge = 1.;
+            self.surge = self.impact;
         }
-        let next = self.surge * (-dt / DECAY).exp();
+        let next = self.surge * (-dt / decay).exp();
         self.spark_time += (0.32 + 0.32 * self.intensity) * (1. - 0.75 * self.buildup) * dt
-            + 3.6 * DECAY * (self.surge - next);
+            + 3.6 * decay * (self.surge - next);
         self.surge = next;
     }
 }
@@ -325,15 +326,16 @@ mod tests {
         fn run(fps: usize) -> Uniforms {
             let mut data = Uniforms {
                 spark_time: 5.,
+                impact: 1.,
                 ..Default::default()
             };
-            data.advance_sparks(0., true);
+            data.advance_sparks(0., true, 0.105);
             assert_eq!(data.spark_time, 5.);
             let dt = 1. / fps as f32;
             let mut previous_speed = f32::INFINITY;
             for _ in 0..fps / 2 {
                 let old = data.spark_time;
-                data.advance_sparks(dt, false);
+                data.advance_sparks(dt, false, 0.105);
                 let speed = (data.spark_time - old) / dt;
                 assert!(speed > 0. && speed <= previous_speed + 0.0001);
                 previous_speed = speed;

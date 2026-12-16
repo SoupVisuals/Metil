@@ -11,9 +11,18 @@ pub(crate) struct Percussion {
     attack: f32,
     high_hold: u32,
     history: [f32; 2],
+    since_attack: f32,
+    cluster: u16,
+    overtones: f32,
+    pluck: bool,
+    onset: bool,
 }
 
 impl Percussion {
+    fn onset_recent(&self) -> bool {
+        self.since_attack < 0.65 && self.overtones > 0.009 && self.high_mean > 0.002
+    }
+
     pub fn advance(
         &mut self,
         short: &[f32],
@@ -22,6 +31,21 @@ impl Percussion {
         high: f32,
         dt: f32,
     ) -> bool {
+        // A plucked note often produces a group of flux peaks as its harmonics
+        // develop. Only the leading edge counts, and only after a similar group.
+        self.since_attack += dt;
+        self.overtones *= 1. - dt / 0.8;
+        self.overtones = self.overtones.max(short[24..96].iter().sum::<f32>());
+        self.onset = onset && self.overtones > 0.009 && short[1..48].iter().any(|&x| x > 0.006);
+        self.pluck = false;
+        if onset {
+            if self.since_attack > 0.15 {
+                self.pluck = self.cluster >= 2 && self.since_attack < 1.4 && self.onset;
+                self.cluster = 0;
+            }
+            self.cluster = self.cluster.saturating_add(1);
+            self.since_attack = 0.;
+        }
         let attack = (self.history[0] + 2. * self.history[1] + high) * 0.25;
         self.attack = attack;
         self.history = [self.history[1], high];
@@ -134,12 +158,16 @@ impl Tracker {
                 // grid with binary subdivisions over every third/fifth hit.
                 let mut off_grid = 0;
                 let mut half = 0;
+                let mut thirds = 0;
                 for &past in &self.ages[..self.len] {
                     let steps = past as f32 / period;
                     if steps > 4.1 {
                         break;
                     }
                     let offset = (steps - steps.round()).abs();
+                    if (offset - 1. / 3.).abs() < 0.055 {
+                        thirds += 1;
+                    }
                     if (offset - 0.5).abs() < 0.04 {
                         half += 1;
                     }
@@ -147,7 +175,7 @@ impl Tracker {
                         off_grid += 1;
                     }
                 }
-                if off_grid >= 5 && half == 0 {
+                if (off_grid >= 5 || thirds >= 2) && half == 0 {
                     continue;
                 }
                 let prior = if (period - self.previous_period).abs() < period * 0.035 {
@@ -205,6 +233,8 @@ impl Tracker {
         // spectral activity continues. Silence always uses the short timeout.
         let limit = if self.confidence > 0.85 && percussion.high_mean > 0.014 {
             12.
+        } else if self.confidence > 0.85 && percussion.onset_recent() {
+            4.5
         } else {
             2.5
         };
@@ -218,6 +248,20 @@ impl Tracker {
             self.previous_period = 0.;
         }
         let mut beat = false;
+        // Avoid moving a crisp drum grid toward the strings or voice behind it.
+        let acoustic = percussion.high_mean < 0.035;
+        let pluck = percussion.pluck && acoustic;
+        let onset = onset || pluck;
+        if acoustic
+            && self.since_match > self.rate * 0.45
+            && self.period > 0.
+            && percussion.onset
+            && self.confidence >= 0.6
+            && self.elapsed.min((self.elapsed - self.period).abs()) < self.rate * 0.04
+        {
+            // A softer attack can confirm the clock, without pulling its phase.
+            self.since_match = 0.;
+        }
         if onset {
             if self.period == 0. {
                 if let Some((period, quality)) = self.candidate() {
@@ -236,13 +280,15 @@ impl Tracker {
                 } else {
                     self.elapsed
                 };
-                let tolerance = if active && self.confidence > 0.85 {
+                let tolerance = if pluck {
+                    0.042
+                } else if active && self.confidence > 0.85 {
                     0.015
                 } else {
                     0.026
                 };
                 if error.abs() < self.rate * tolerance {
-                    self.period += error * 0.015;
+                    self.period += error * if pluck { 0.045 } else { 0.015 };
                     self.elapsed -= error * 0.23;
                     self.since_match = 0.;
                     self.confidence += (1. - self.confidence) * 0.2;

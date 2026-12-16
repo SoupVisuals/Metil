@@ -6,6 +6,9 @@ cbuffer Audio : register(b0) {
     float brightness, intensity, beat, phase;
     float spark_time, surge;
     float buildup, impact;
+    float4 gradient[2];
+    float bassLevel, bassAttack;
+    float2 padding;
 };
 
 float4 vertex(uint id : SV_VertexID) : SV_POSITION {
@@ -23,16 +26,10 @@ float spectrumX(float x) {
 }
 
 float3 palette(float x) {
-    float warmth = smoothstep(0.28,0.65,brightness);
-    float3 low = lerp(float3(0.12,0.65,1),float3(1,0.38,0.27),warmth);
-    float3 mid = lerp(float3(0.43,0.34,1),float3(1,0.82,0.23),warmth);
-    float3 high = lerp(float3(0.83,0.34,1),float3(0.15,1,0.75),warmth);
-    float3 tint = lerp(low,mid,smoothstep(0,0.55,x));
-    return lerp(tint,high,smoothstep(0.46,1,x));
+    return lerp(gradient[0].rgb, gradient[1].rgb, smoothstep(0,1,x));
 }
 
 float3 beatVignette(float2 uv) {
-    // Hold the rim for about 50 ms, then clear it before the next fast beat.
     float flash = smoothstep(0.12, 0.70, pulse);
     if (flash <= 0) return 0;
 
@@ -67,6 +64,15 @@ float4 pixel(float4 pos : SV_POSITION) : SV_TARGET {
     float dist = abs(p.y);
     float fade = smoothstep(0,0.08,p.x)*smoothstep(0,0.08,1-p.x);
     col += tint * exp(-dist*8) * (0.055 + 0.10*pulse + 0.13*energy);
+    // A pressure wave below the baseline. A new low note lights the
+    // leading edge, while sustained energy keeps the reflection open.
+    float arch = sin(3.141593*p.x);
+    float depth = 0.035 + arch*(0.20 + 0.024*sin(time*2.0+8*p.x));
+    float offset = abs(p.y + bassLevel*depth);
+    float ridge = exp(-offset*resolution.y*0.38);
+    float haze = exp(-offset*24.0);
+    col += fade*bassLevel*(tint*(0.42*haze+0.48*ridge)
+           + (0.32+tint*0.68)*bassAttack*(ridge+0.4*haze));
     // Thin flowing contours trace interpolated FFT magnitudes behind the bars.
     float b = bin - 0.5;
     float a = lerp(amplitude(int(floor(b))),amplitude(int(floor(b))+1),smoothstep(0,1,frac(b)));
@@ -81,10 +87,10 @@ float4 pixel(float4 pos : SV_POSITION) : SV_TARGET {
     float h = 1.5+resolution.y*energy*(0.46+0.075*beat+0.055*kick);
     float bw = resolution.x*0.91/32;
     float side = abs(frac(bin)-0.5)*bw - bw*0.31;
-    float dy = (p.y>0 ? p.y : -p.y*1.75)*resolution.y;
+    float dy = (p.y>0 ? p.y : -p.y*(1.75-0.32*bassLevel))*resolution.y;
     float edge = max(side,dy-h);
     float mask = saturate(0.5-edge);
-    float reflectivity = p.y>0 ? 1 : 0.4*exp(-dist*6);
+    float reflectivity = p.y>0 ? 1 : (0.4+0.32*bassLevel)*exp(-dist*6);
     float3 fill = tint*(0.38+0.61*dy/h)+0.09*pulse+0.28*kick;
     col = lerp(col,fill,mask*reflectivity);
     col += (0.55+tint*0.5)*saturate(1.5-abs(dy-h))*saturate(0.5-side)*reflectivity;

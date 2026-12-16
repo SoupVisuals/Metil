@@ -1,8 +1,12 @@
 mod audio;
+mod bass;
 mod capture;
 mod gpu;
+mod manifest;
 mod monitor;
+mod mood;
 mod player;
+mod radar;
 mod system_cache;
 
 use audio::Source;
@@ -13,9 +17,65 @@ use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 
 const HEADER: f32 = 64.;
-const FOOTER: f32 = 44.;
+const FOOTER: f32 = 140.;
+
+#[derive(Default)]
+struct Hit {
+    period: f32,
+    peak: f32,
+    age: f32,
+}
+
+impl Hit {
+    // A short transient releases as its energy falls. Sustained bass can
+    // extend the flash up to a fraction of the current musical beat.
+    fn decay(&mut self, dt: f32, new: bool, bpm: Option<f32>, level: f32) -> f32 {
+        if new {
+            self.period = 60. / bpm.unwrap_or(120.).clamp(55., 200.);
+            self.age = 0.;
+            self.peak = level.max(0.001);
+        } else {
+            self.age += dt;
+            self.peak = self.peak.max(level);
+        }
+        let sustain = (level / self.peak.max(0.001)).clamp(0., 1.);
+        let gate = (1. - self.age / self.period.max(0.3) * 1.65).clamp(0., 1.);
+        (self.period * (0.105 + 0.29 * sustain * gate)).clamp(0.04, 0.30)
+    }
+}
+
+// Paint the pulse inside a fixed box so it never participates in flex sizing.
+fn beat_indicator(color: u32, beat: f32, pulse: f32, impact: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let center = bounds.center();
+            let mut disc = |radius: f32, tint: Hsla| {
+                let r = px(radius);
+                window.paint_quad(
+                    fill(
+                        Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
+                        tint,
+                    )
+                    .corner_radii(r),
+                );
+            };
+            let tint = Hsla::from(rgb(color));
+            let strength = beat * impact;
+            let core = 4. + 2.5 * strength;
+            disc(11. - 3. * pulse, tint.opacity(0.32 * strength));
+            disc(core, tint);
+            disc(core, Hsla::from(rgb(0xffffff)).opacity(pulse * impact));
+        },
+    )
+    .size(px(22.))
+    .flex_none()
+}
 
 struct Visualizer {
+    hit: Hit,
+    bass: bass::Bass,
+    moods: radar::Tracker,
     source: Source,
     monitor: monitor::Monitor,
     gpu: Surface,
@@ -54,6 +114,9 @@ impl Visualizer {
             ..Default::default()
         };
         self.last_beat = (0, 0);
+        self.moods = radar::Tracker::default();
+        self.hit = Hit::default();
+        self.bass = bass::Bass::default();
         self.monitor = monitor::Monitor::new();
         cx.notify();
     }
@@ -67,11 +130,19 @@ impl Render for Visualizer {
         self.last = now;
         let snap = self.source.sample(dt, &mut self.monitor);
         if snap.end_frame.is_none() || self.last_beat.0 != snap.generation {
+            self.moods = radar::Tracker::default();
+            self.bass = bass::Bass::default();
             self.data.beat = 0.;
             self.data.surge = 0.;
             self.data.buildup = 0.;
             self.data.pulse = 0.;
         }
+        self.bass.update(&snap.spectrum, dt);
+        self.data.low = if self.motion {
+            [self.bass.level, self.bass.attack, 0., 0.]
+        } else {
+            [0.; 4]
+        };
         let key = (snap.generation, snap.beat_count);
         // A cache miss between the beat and this render can clear rhythm
         // while the cumulative counter still contains a valid fresh pulse.
@@ -83,7 +154,39 @@ impl Render for Visualizer {
         if snap.end_frame.is_some() {
             self.last_beat = key;
         }
-        let (brightness, intensity) = snap.mood.map_or((0., 0.), |m| (m.brightness, m.intensity));
+        let emotion = self.source.emotion();
+        let estimate = emotion.or_else(|| {
+            snap.mood.map(|m| mood::Emotion {
+                valence: m.brightness,
+                arousal: m.intensity,
+                detached: false,
+            })
+        });
+        let profile = self.moods.update(estimate, emotion.is_some(), dt);
+        let emotion = self.moods.neural_estimate();
+        let (mut brightness, mut intensity) =
+            snap.mood.map_or((0., 0.), |m| (m.brightness, m.intensity));
+        if let Some(e) = emotion {
+            brightness = 0.75 * e.valence + 0.25 * brightness;
+            intensity = 0.70 * e.arousal + 0.30 * intensity;
+        }
+        let colors = profile.as_ref().map_or([0x789adc, 0x72e7ea], |p| p.colors);
+        let weights = profile.as_ref().map_or([0.; 6], |p| p.weights);
+        for (current, target) in self
+            .data
+            .gradient
+            .iter_mut()
+            .zip(colors.map(radar::channels))
+        {
+            let k = if *current == [0.; 4] {
+                1.
+            } else {
+                1. - (-dt * 3.).exp()
+            };
+            for (a, b) in current.iter_mut().zip(target) {
+                *a += (b - *a) * k;
+            }
+        }
         let mix = 1. - (-dt * 3.).exp();
         self.data.brightness += (brightness - self.data.brightness) * mix;
         self.data.intensity += (intensity - self.data.intensity) * mix;
@@ -91,7 +194,6 @@ impl Render for Visualizer {
             let target = self.source.buildup();
             self.data.buildup += (target - self.data.buildup) * (1. - (-dt * 18.).exp());
             self.data.time += dt * (0.45 + 1.35 * self.data.intensity);
-            self.data.advance_sparks(dt, new_beat);
         }
         if new_beat {
             // Hold the strength of this hit throughout its release.
@@ -101,16 +203,25 @@ impl Render for Visualizer {
                         .clamp(0., 1.)
                         .sqrt();
         }
+        let decay = self.hit.decay(
+            dt,
+            new_beat,
+            snap.rhythm.map(|r| r.bpm),
+            snap.bass + 0.35 * snap.rms,
+        );
+        if self.motion {
+            self.data.advance_sparks(dt, new_beat, decay);
+        }
         self.data.phase = snap.rhythm.map_or(0., |r| r.phase);
         self.data.beat = if new_beat {
             1.
         } else {
-            self.data.beat * (-dt * 4.).exp()
+            self.data.beat * (-dt / (1.65 * decay)).exp()
         };
         self.data.pulse = if new_beat {
             1.
         } else {
-            self.data.pulse * (-7. * dt).exp()
+            self.data.pulse * (-dt / decay).exp()
         };
         for (level, amp) in self.data.bands.iter_mut().zip(snap.spectrum) {
             let target = ((amp.max(1e-5).log10() + 3.6) / 3.6).clamp(0., 1.);
@@ -144,14 +255,11 @@ impl Render for Visualizer {
         let bpm = snap
             .rhythm
             .map_or_else(|| "-- BPM".to_string(), |r| format!("{:.0} BPM", r.bpm));
-        let (mood, color) = match snap.mood {
-            None => ("—", 0x70829c),
-            Some(m) => match (m.brightness >= 0.48, m.intensity >= 0.54) {
-                (false, false) => ("Deep", 0x849cff),
-                (false, true) => ("Driving", 0xbb8aff),
-                (true, false) => ("Airy", 0x63ebdc),
-                (true, true) => ("Radiant", 0xffbc78),
-            },
+        let (mood, color) = profile.map_or(("—", 0x70829c), |p| p.label);
+
+        let mood_text = match emotion {
+            Some(_) => format!("MERT+  {mood}"),
+            None => format!("MOOD ~ {mood}"),
         };
         let failed = self.source.failed();
         let (status, button) = if let Some(player) = self.source.player() {
@@ -275,22 +383,72 @@ impl Render for Visualizer {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .size(px(8. + self.data.beat * 5.))
-                                    .rounded_full()
-                                    .bg(rgb(if self.data.beat > 0.55 {
-                                        0xffffff
-                                    } else {
-                                        color
-                                    })),
-                            )
+                            .w(px(88.))
+                            .flex_none()
+                            .gap(px(4.))
+                            .child(beat_indicator(
+                                color,
+                                self.data.beat,
+                                self.data.pulse,
+                                self.data.impact,
+                            ))
                             .child(bpm),
                     )
-                    .child(div().text_color(rgb(color)).child(format!("MOOD ~ {mood}")))
-                    .child(format!("{} Hz", self.source.rate))
-                    .child(format!("RMS  {meter} dBFS")),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_color(rgb(color)).child(mood_text))
+                            .child(
+                                div()
+                                    .h(px(4.))
+                                    .w(px(112.))
+                                    .rounded_full()
+                                    .bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(rgb(colors[0]), 0.),
+                                        linear_color_stop(rgb(colors[1]), 1.),
+                                    )),
+                            )
+                            .when_some(profile.as_ref(), |d, p| {
+                                d.child(div().font_family("Segoe UI").child(p.name))
+                            })
+                            .when_some(emotion, |d, e| {
+                                d.child(format!("V {:.2}  A {:.2}", e.valence, e.arousal))
+                            }),
+                    )
+                    .child(radar::view(
+                        weights,
+                        profile.as_ref().map(|p| p.active),
+                        colors,
+                    ))
+                    .when(width >= 680., |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(format!("{} Hz", self.source.rate))
+                                .child(format!("RMS  {meter} dBFS"))
+                                .child(
+                                    div().flex().items_center().gap_2().child("BASS").child(
+                                        div()
+                                            .w(px(72.))
+                                            .h(px(5.))
+                                            .bg(rgb(0x243147))
+                                            .rounded_full()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(px(72. * self.bass.level))
+                                                    .rounded_full()
+                                                    .bg(rgb(colors[1])),
+                                            ),
+                                    ),
+                                ),
+                        )
+                    }),
             )
     }
 }
@@ -324,7 +482,7 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(960.), px(540.)), cx);
+        let bounds = Bounds::centered(None, size(px(960.), px(636.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -350,6 +508,9 @@ fn main() -> anyhow::Result<()> {
                 };
                 cx.new(|_| Visualizer {
                     source,
+                    moods: radar::Tracker::default(),
+                    hit: Hit::default(),
+                    bass: bass::Bass::default(),
                     monitor: monitor::Monitor::new(),
                     gpu,
                     data: Uniforms::default(),
@@ -365,4 +526,23 @@ fn main() -> anyhow::Result<()> {
         cx.activate(true);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Hit;
+    #[test]
+    fn beat_release_tracks_duration_and_tempo() {
+        fn response(bpm: f32, tail: f32) -> f32 {
+            let mut hit = Hit::default();
+            hit.decay(0., true, Some(bpm), 1.);
+            let mut pulse = 1.;
+            for _ in 0..15 {
+                pulse *= (-0.01 / hit.decay(0.01, false, None, tail)).exp();
+            }
+            pulse
+        }
+        assert!(response(120., 0.1) < response(120., 1.));
+        assert!(response(160., 1.) < response(90., 1.));
+    }
 }

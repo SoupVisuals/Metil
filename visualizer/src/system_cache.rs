@@ -250,6 +250,13 @@ pub struct StreamCache {
 impl StreamCache {
     pub fn open(dir: Option<PathBuf>, rate: u32, channels: usize) -> Result<Self, metil::Error> {
         let (analyzer, reader) = Analyzer::new(rate, channels, HOP)?;
+        let dir = dir.filter(|path| match crate::manifest::Cache::System.prepare(path) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("System cache disabled: {e}");
+                false
+            }
+        });
         let library = dir
             .as_ref()
             .map(|path| Library::open(path, rate, channels))
@@ -820,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_record_loads_without_guessing_neighbors() {
+    fn unversioned_library_is_not_reused() {
         let dir = tempdir().unwrap();
         let pcm = signal(943, 150);
         let mut c = StreamCache::open(None, 48000, 1).unwrap();
@@ -838,7 +845,7 @@ mod tests {
         segment.track.write(key.as_bytes(), &mut legacy).unwrap();
         fs::write(path, legacy).unwrap();
         let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
-        assert!(feed(&mut c, &pcm) > 140);
+        assert_eq!(feed(&mut c, &pcm), 0);
     }
 
     #[test]
@@ -851,10 +858,10 @@ mod tests {
         drop(c);
         let path = fs::read_dir(dir.path())
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "bin"))
+            .unwrap();
         let mut b = fs::read(&path).unwrap();
         b[200] ^= 1;
         fs::write(path, b).unwrap();

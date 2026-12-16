@@ -27,10 +27,12 @@ Orb particles(uint corner:SV_VertexID,uint id:SV_InstanceID) {
     float seed=hash(3*id+2);
     float age=frac(hash(3*id+3)+spark_time*(0.023+0.048*depth));
     float x=seed+0.015*sin(tau*(seed+age)+time*0.35);
+    float pressure=bassLevel*exp(-abs(age-0.39)*5);
+    x+=(seed-0.5)*pressure*0.085;
     float band=spectrumX(x);
     float sound=amplitude(int(band*31.99));
-    float gain=(0.10+0.33*sound+0.15*surge)*sin(tau*0.5*age);
-    float radius=2.0+4.0*depth+12*pow(depth,24);
+    float gain=(0.10+0.33*sound+0.15*surge+0.24*pressure)*sin(tau*0.5*age);
+    float radius=2.0+2.5*pressure+4.0*depth+12*pow(depth,24);
     Orb o;
     o.color=gain*palette(band)*(1-0.68*depth);
     o.uv=float2(corner&1,corner>>1)*2-1;

@@ -90,6 +90,7 @@ fn restore_history(data: &mut [Feature], rate: usize) {
         }
         let margin = rate / 32;
         let mut right = anchor;
+        let mut missed = false;
         for k in 1.. {
             let predicted = anchor as f64 - k as f64 * period;
             if predicted < -(margin as f64) {
@@ -111,8 +112,16 @@ fn restore_history(data: &mut [Feature], rate: usize) {
             let audible = nearby.iter().any(|f| f.rms > 0.001);
             let transient = nearby.iter().any(|f| f.kick > 0.002 || f.accent > 0.004);
             if !audible || !transient {
-                break;
+                // A rest can be part of the opening motif. Keep looking one
+                // step further without adding a pulse on the rest itself.
+                if prior.is_some() || missed || k > 8 {
+                    break;
+                }
+                missed = true;
+                right = frame;
+                continue;
             }
+            missed = false;
             data[block].cue.beat = Some((frame % HOP) as u16);
             for (j, f) in data[block..right / HOP].iter_mut().enumerate() {
                 let elapsed = ((block + j + 1) * HOP - 1 - frame) as f64;
@@ -268,6 +277,14 @@ fn repair(data: &mut [Feature], rate: usize) {
             let mut supported = 0;
             let mut missing = 0;
             let mut active = true;
+            let local_peak = |frame: usize| {
+                data[frame.saturating_sub(rate / 20) / HOP
+                    ..=((frame + rate / 20) / HOP).min(data.len() - 1)]
+                    .iter()
+                    .map(|f| f.rms)
+                    .fold(0., f32::max)
+            };
+            let floor = 0.05 * local_peak(left).max(local_peak(right));
             for k in 1..n {
                 let pos = at(k);
                 if beats[i + 1..j].iter().any(|&b| b.abs_diff(pos) < rate / 24) {
@@ -276,7 +293,7 @@ fn repair(data: &mut [Feature], rate: usize) {
                 missing += 1;
                 let nearby = &data[pos.saturating_sub(rate / 40) / HOP
                     ..=((pos + rate / 24) / HOP).min(data.len() - 1)];
-                active &= nearby.iter().any(|f| f.rms > 0.001);
+                active &= nearby.iter().any(|f| f.rms > floor.max(0.001));
                 if nearby.iter().any(|f| f.accent > 0.002) {
                     supported += 1
                 }

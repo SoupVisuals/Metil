@@ -80,6 +80,7 @@ fn decode(path: &Path, rate: u32, channels: usize) -> Result<Vec<f32>> {
 }
 
 pub struct Prepared {
+    mood_file: Option<std::path::PathBuf>,
     track: Track,
     pcm: Vec<f32>,
     hit: bool,
@@ -99,8 +100,17 @@ pub fn prepare(path: &Path, rate: u32, channels: usize, playback: bool) -> Resul
         Vec::new()
     };
     let start = Instant::now();
-    let cached = fs::read(&file)
-        .ok()
+    let disk = match crate::manifest::Cache::Local.prepare(&dir) {
+        Ok(()) => true,
+        Err(err) if playback => {
+            eprintln!("Local cache disabled: {err}");
+            false
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let cached = disk
+        .then(|| fs::read(&file).ok())
+        .flatten()
         .and_then(|b| Track::read(&b, key.as_bytes(), rate, channels).ok())
         .filter(|t| !playback || t.frames() == (pcm.len() / channels) as u64);
     let hit = cached.is_some();
@@ -112,7 +122,9 @@ pub fn prepare(path: &Path, rate: u32, channels: usize, playback: bool) -> Resul
         }
         let track = Track::analyze(&pcm, rate, channels)?;
         let save = (|| -> Result<()> {
-            fs::create_dir_all(&dir)?;
+            if !disk {
+                return Ok(());
+            }
             let mut tmp = NamedTempFile::new_in(&dir)?;
             track.write(key.as_bytes(), &mut tmp)?;
             tmp.as_file().sync_all()?;
@@ -142,6 +154,7 @@ pub fn prepare(path: &Path, rate: u32, channels: usize, playback: bool) -> Resul
         file.display()
     );
     Ok(Prepared {
+        mood_file: disk.then(|| file.with_extension("mert")),
         track,
         pcm,
         hit,
@@ -160,6 +173,8 @@ struct Clock {
 }
 
 pub struct Player {
+    model: Option<crate::mood::Local>,
+    pub emotion: Option<crate::mood::Emotion>,
     _stream: cpal::Stream,
     clock: Arc<Clock>,
     track: Track,
@@ -186,11 +201,14 @@ impl Player {
             "Expected mono/stereo f32 at 44.1 or 48 kHz"
         );
         let Prepared {
+            mood_file,
             track,
             pcm,
             hit,
             buildup,
         } = prepare(path, rate, channels, true)?;
+        let pcm = Arc::new(pcm);
+        let model = crate::mood::Local::open(pcm.clone(), rate, channels, mood_file);
         let clock = Arc::new(Clock::default());
         let output = clock.clone();
         let error = clock.clone();
@@ -238,6 +256,8 @@ impl Player {
         )?;
         stream.play()?;
         Ok(Self {
+            model,
+            emotion: None,
             _stream: stream,
             clock,
             track,
@@ -261,6 +281,7 @@ impl Player {
         self.clock.failed.load(Ordering::Acquire)
     }
     pub fn sample(&mut self) -> Snapshot {
+        self.emotion = None;
         self.buildup = 0.;
         self.clock.ready.store(true, Ordering::Release);
         if self.clock.restart.load(Ordering::Acquire) {
@@ -279,6 +300,8 @@ impl Player {
             .get(pos as usize / metil::cache::HOP)
             .copied()
             .unwrap_or_default();
-        self.track.at(pos).unwrap_or_default()
+        let snapshot = self.track.at(pos).unwrap_or_default();
+        self.emotion = self.model.as_mut().and_then(|m| m.at(pos));
+        snapshot
     }
 }

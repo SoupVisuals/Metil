@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind, Write};
 
 pub const HOP: usize = 256;
 // Bump on changes to the layout, analysis or decoder settings.
-const MAGIC: &[u8; 8] = b"METIL\0\0\x02";
+const MAGIC: &[u8; 8] = b"METIL\0\0\x03";
 const HEADER: usize = 8 + 32 + 4 + 4 + 8;
 const RECORD: usize = 32 * 4 + 12 * 4 + 8 + 8 + 8 + 4;
 const CHECKSUM: usize = 32;
@@ -179,11 +179,14 @@ impl Track {
         &self.attacks[a..b.max(a)]
     }
 
-    fn supported(&self, frame: u64) -> bool {
+    fn nearby_peak(&self, frame: u64) -> f32 {
         let margin = self.rate as u64 / 50;
         let start = frame.saturating_sub(margin) as usize / HOP;
         let end = ((frame + margin).min(self.frames - 1) as usize) / HOP;
-        self.snapshots[start..=end].iter().any(|s| s.rms > 0.001)
+        self.snapshots[start..=end]
+            .iter()
+            .map(|s| s.rms)
+            .fold(0., f32::max)
     }
 
     fn refine(&mut self) {
@@ -215,7 +218,8 @@ impl Track {
                 {
                     for k in 1..steps as usize {
                         let frame = prev + (gap * k as f64 / steps).round() as u64;
-                        if self.supported(frame) {
+                        let floor = 0.05 * self.nearby_peak(prev).max(self.nearby_peak(f));
+                        if self.nearby_peak(frame) > floor.max(0.001) {
                             repaired.push(frame);
                         }
                     }
