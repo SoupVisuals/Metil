@@ -7,6 +7,7 @@ mod monitor;
 mod mood;
 mod player;
 mod radar;
+mod sync;
 mod system_cache;
 
 use audio::Source;
@@ -73,7 +74,9 @@ fn beat_indicator(color: u32, beat: f32, pulse: f32, impact: f32) -> impl IntoEl
 }
 
 struct Visualizer {
+    sync: sync::SyncView,
     hit: Hit,
+    percussion: bass::Percussion,
     bass: bass::Bass,
     moods: radar::Tracker,
     source: Source,
@@ -113,10 +116,12 @@ impl Visualizer {
             spark_time: self.data.spark_time,
             ..Default::default()
         };
+        self.sync.reset();
         self.last_beat = (0, 0);
         self.moods = radar::Tracker::default();
         self.hit = Hit::default();
         self.bass = bass::Bass::default();
+        self.percussion = bass::Percussion::default();
         self.monitor = monitor::Monitor::new();
         cx.notify();
     }
@@ -130,14 +135,17 @@ impl Render for Visualizer {
         self.last = now;
         let snap = self.source.sample(dt, &mut self.monitor);
         if snap.end_frame.is_none() || self.last_beat.0 != snap.generation {
+            self.sync.reset();
             self.moods = radar::Tracker::default();
             self.bass = bass::Bass::default();
+            self.percussion = bass::Percussion::default();
             self.data.beat = 0.;
             self.data.surge = 0.;
             self.data.buildup = 0.;
             self.data.pulse = 0.;
         }
         self.bass.update(&snap.spectrum, dt);
+        let accent = self.percussion.accent(&snap.spectrum, dt);
         self.data.low = if self.motion {
             [self.bass.level, self.bass.attack, 0., 0.]
         } else {
@@ -146,11 +154,21 @@ impl Render for Visualizer {
         let key = (snap.generation, snap.beat_count);
         // A cache miss between the beat and this render can clear rhythm
         // while the cumulative counter still contains a valid fresh pulse.
-        let new_beat = key != self.last_beat
+        let actual = key != self.last_beat
             && snap
                 .last_beat_frame
                 .zip(snap.end_frame)
                 .is_some_and(|(beat, end)| end.saturating_sub(beat) <= self.source.rate as u64 / 8);
+        let new_beat = snap.end_frame.is_some_and(|end| {
+            let (pos, preview) = self.source.player().map_or((end, None), |p| {
+                (
+                    p.position,
+                    Some(p.upcoming(self.sync.lead, snap.beat_count)),
+                )
+            });
+            self.sync
+                .update(&snap, self.source.rate, pos, preview, actual)
+        });
         if snap.end_frame.is_some() {
             self.last_beat = key;
         }
@@ -199,7 +217,7 @@ impl Render for Visualizer {
             // Hold the strength of this hit throughout its release.
             self.data.impact = 0.52
                 + 0.48
-                    * ((snap.bass + 0.5 * snap.rms + snap.attack) * 2.)
+                    * ((snap.bass + 0.5 * snap.rms + snap.attack) * 1.6 + 0.4 * accent)
                         .clamp(0., 1.)
                         .sqrt();
         }
@@ -246,7 +264,7 @@ impl Render for Visualizer {
         let width = f32::from(size.width);
         let tiles = self.monitor.view(
             now,
-            width,
+            width - 48.,
             self.source.player().is_some(),
             snap.rhythm.map(|r| r.confidence),
             self.motion,
@@ -324,12 +342,39 @@ impl Render for Visualizer {
                             )
                         },
                     ))
-                    .child(tiles)
+                    .when(!self.sync.visible, |d| d.child(tiles))
+                    .when(self.sync.visible, |d| {
+                        d.child(
+                            div()
+                                .id("lead")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync.lead = (this.sync.lead + 5) % 55;
+                                    cx.notify();
+                                }))
+                                .child(format!("Lead {} ms", self.sync.lead)),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(if width < 640. { 7. } else { 12. }))
+                            .child(
+                                div()
+                                    .id("sync")
+                                    .cursor_pointer()
+                                    .text_color(rgb(if self.sync.visible {
+                                        0x50efd2
+                                    } else {
+                                        0x98a9c4
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync.visible = !this.sync.visible;
+                                        cx.notify();
+                                    }))
+                                    .child("Sync"),
+                            )
                             .child(
                                 div()
                                     .id("scene")
@@ -394,60 +439,59 @@ impl Render for Visualizer {
                             ))
                             .child(bpm),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_color(rgb(color)).child(mood_text))
-                            .child(
-                                div()
-                                    .h(px(4.))
-                                    .w(px(112.))
-                                    .rounded_full()
-                                    .bg(linear_gradient(
-                                        90.,
-                                        linear_color_stop(rgb(colors[0]), 0.),
-                                        linear_color_stop(rgb(colors[1]), 1.),
-                                    )),
-                            )
-                            .when_some(profile.as_ref(), |d, p| {
-                                d.child(div().font_family("Segoe UI").child(p.name))
-                            })
-                            .when_some(emotion, |d, e| {
-                                d.child(format!("V {:.2}  A {:.2}", e.valence, e.arousal))
-                            }),
-                    )
-                    .child(radar::view(
-                        weights,
-                        profile.as_ref().map(|p| p.active),
-                        colors,
-                    ))
-                    .when(width >= 680., |d| {
+                    .when(self.sync.visible, |d| d.child(self.sync.view()))
+                    .when(!self.sync.visible, |d| {
                         d.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(format!("{} Hz", self.source.rate))
-                                .child(format!("RMS  {meter} dBFS"))
-                                .child(
-                                    div().flex().items_center().gap_2().child("BASS").child(
-                                        div()
-                                            .w(px(72.))
-                                            .h(px(5.))
-                                            .bg(rgb(0x243147))
-                                            .rounded_full()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(px(72. * self.bass.level))
-                                                    .rounded_full()
-                                                    .bg(rgb(colors[1])),
-                                            ),
+                                .child(div().text_color(rgb(color)).child(mood_text))
+                                .child(div().h(px(4.)).w(px(112.)).rounded_full().bg(
+                                    linear_gradient(
+                                        90.,
+                                        linear_color_stop(rgb(colors[0]), 0.),
+                                        linear_color_stop(rgb(colors[1]), 1.),
                                     ),
-                                ),
+                                ))
+                                .when_some(profile.as_ref(), |d, p| {
+                                    d.child(div().font_family("Segoe UI").child(p.name))
+                                })
+                                .when_some(emotion, |d, e| {
+                                    d.child(format!("V {:.2}  A {:.2}", e.valence, e.arousal))
+                                }),
                         )
+                        .child(radar::view(
+                            weights,
+                            profile.as_ref().map(|p| p.active),
+                            colors,
+                        ))
+                        .when(width >= 680., |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(format!("{} Hz", self.source.rate))
+                                    .child(format!("RMS  {meter} dBFS"))
+                                    .child(
+                                        div().flex().items_center().gap_2().child("BASS").child(
+                                            div()
+                                                .w(px(72.))
+                                                .h(px(5.))
+                                                .bg(rgb(0x243147))
+                                                .rounded_full()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(px(72. * self.bass.level))
+                                                        .rounded_full()
+                                                        .bg(rgb(colors[1])),
+                                                ),
+                                        ),
+                                    ),
+                            )
+                        })
                     }),
             )
     }
@@ -472,6 +516,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let local = path.as_deref().map(player::Player::open).transpose()?;
+    let reference = path
+        .as_deref()
+        .and_then(sync::reference)
+        .unwrap_or_default();
     let title = local
         .as_ref()
         .map_or_else(|| "Metil".to_string(), |p| format!("Metil — {}", p.name));
@@ -508,8 +556,10 @@ fn main() -> anyhow::Result<()> {
                 };
                 cx.new(|_| Visualizer {
                     source,
+                    sync: sync::SyncView::new(reference),
                     moods: radar::Tracker::default(),
                     hit: Hit::default(),
+                    percussion: bass::Percussion::default(),
                     bass: bass::Bass::default(),
                     monitor: monitor::Monitor::new(),
                     gpu,

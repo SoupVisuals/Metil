@@ -24,6 +24,16 @@ fn invalid() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid or stale Metil cache")
 }
 
+impl Analyzer {
+    /// Preserve the original grid for offline refinement and calibration.
+    pub fn for_context(rate: u32, channels: usize) -> Result<(Self, crate::Reader), crate::Error> {
+        let (mut analyzer, reader) = Self::new(rate, channels, HOP)?;
+        analyzer.tracker.offline = true;
+        analyzer.reserve.offline = true;
+        Ok((analyzer, reader))
+    }
+}
+
 impl Track {
     /// Freeze a contiguous run of full analysis blocks without retaining PCM.
     /// The first block can have any absolute offset. Rebase all event clocks.
@@ -98,10 +108,12 @@ impl Track {
     }
 
     pub fn analyze(pcm: &[f32], rate: u32, channels: usize) -> Result<Self, crate::Error> {
-        let (mut analyzer, mut reader) = Analyzer::new(rate, channels, HOP)?;
+        let (mut analyzer, mut reader) = Analyzer::for_context(rate, channels)?;
         if pcm.is_empty() || !pcm.len().is_multiple_of(channels) {
             return Err(crate::Error::InvalidBlock);
         }
+        // Full-track alignment uses both past and future accents. A live
+        // phase switch would split an otherwise continuous run in two.
         let frames = (pcm.len() / channels) as u64;
         let mut snapshots = Vec::with_capacity((frames as usize).div_ceil(HOP));
         let mut attacks = Vec::new();

@@ -18,6 +18,90 @@ pub(crate) struct Percussion {
     onset: bool,
 }
 
+// Strong low-pass filtering removes the usual hi-hat and snare cues.
+// Look for simultaneous rises across the remaining midrange. A single
+// sinusoid and its Hann side lobes must not become a drum hit.
+#[derive(Default)]
+pub(crate) struct FilteredAttacks {
+    previous: [f32; 32],
+    cooldown: f32,
+    texture: f32,
+    recent: f32,
+    running: bool,
+    hold: u32,
+}
+
+impl FilteredAttacks {
+    // The reserve grid never contributes candidates to the primary tracker.
+    pub fn advance(
+        &mut self,
+        tracker: &mut Tracker,
+        long: Option<&[f32]>,
+        percussion: &Percussion,
+        level: f32,
+        dt: f32,
+        primary: (Option<Rhythm>, bool),
+    ) -> (Option<Rhythm>, bool) {
+        let hit = long.is_some_and(|bins| self.update(bins, dt));
+        if primary.0.is_some() || self.cooldown > 0. {
+            if self.running {
+                tracker.reset();
+                self.running = false;
+            }
+            return primary;
+        }
+        self.running |= hit;
+        if !self.running {
+            return primary;
+        }
+        tracker.advance(hit, percussion, level, self.recent > 0.)
+    }
+
+    fn update(&mut self, bins: &[f32], dt: f32) -> bool {
+        self.hold = self.hold.saturating_sub(1);
+        self.recent = (self.recent - dt).max(0.);
+        self.cooldown = (self.cooldown - dt).max(0.);
+        if bins[160..400].iter().any(|&x| x >= 0.0005) {
+            // A short breakdown in full-band music is not a new source.
+            // A filtered track from a fresh reset can still start immediately.
+            self.cooldown = 4.;
+            self.recent = 0.;
+        }
+        // A pitched voice can spread into several bins during vibrato.
+        // Require some residual noise above its lower harmonics as well.
+        let upper = (2000. * 4. * dt).round() as usize;
+        self.texture = (self.texture - dt).max(0.);
+        if self.cooldown == 0.
+            && bins[upper..upper + 32]
+                .iter()
+                .filter(|&&v| v > 0.0002)
+                .nth(3)
+                .is_some()
+        {
+            self.texture = 0.4;
+        }
+        // The 2048-point window spans four long hops.
+        let start = (700. * 4. * dt).round() as usize;
+        let band = &bins[start..start + 32];
+        let mut sum = 0.;
+        let mut power = 0.;
+        if self.cooldown == 0. && self.hold == 0 && self.texture > 0. {
+            for (&x, &prev) in band.iter().zip(&self.previous) {
+                let rise = (x - prev).max(0.);
+                sum += rise;
+                power += rise * rise;
+            }
+        }
+        self.previous.copy_from_slice(band);
+        if power > 0.008 * 0.008 && sum * sum > 6.25 * power {
+            self.recent = 0.7;
+            self.hold = (0.14 / dt).ceil() as u32;
+            return true;
+        }
+        false
+    }
+}
+
 impl Percussion {
     fn onset_recent(&self) -> bool {
         self.since_attack < 0.65 && self.overtones > 0.009 && self.high_mean > 0.002
@@ -108,6 +192,8 @@ pub(crate) struct Tracker {
     confidence: f32,
     since_match: f32,
     previous_period: f32,
+    alignment: Accents,
+    pub offline: bool,
 }
 
 enum Roll {
@@ -126,6 +212,7 @@ impl Tracker {
 
     pub fn reset(&mut self) {
         *self = Self {
+            offline: self.offline,
             rate: self.rate,
             ..Self::default()
         };
@@ -303,7 +390,13 @@ impl Tracker {
             && between.iter().sum::<f32>() > 1.3 * on.iter().sum::<f32>()
     }
 
-    pub fn advance(&mut self, onset: bool, percussion: &Percussion) -> (Option<Rhythm>, bool) {
+    pub fn advance(
+        &mut self,
+        onset: bool,
+        percussion: &Percussion,
+        level: f32,
+        filtered: bool,
+    ) -> (Option<Rhythm>, bool) {
         self.elapsed += 1.;
         self.since_match += 1.;
         for age in &mut self.ages[..self.len] {
@@ -318,7 +411,7 @@ impl Tracker {
         let active = self.len >= 4 && (self.ages[3] as f32) < self.period * 3.5;
         // Coast over short breakdowns only after a firm lock and while
         // spectral activity continues. Silence always uses the short timeout.
-        let limit = if self.confidence > 0.85 && percussion.high_mean > 0.014 {
+        let limit = if self.confidence > 0.85 && (percussion.high_mean > 0.014 || filtered) {
             12.
         } else if self.confidence > 0.85 && percussion.onset_recent() {
             4.5
@@ -369,6 +462,8 @@ impl Tracker {
                 };
                 let tolerance = if pluck {
                     0.042
+                } else if filtered {
+                    0.032
                 } else if active && self.confidence > 0.85 {
                     0.015
                 } else {
@@ -391,7 +486,12 @@ impl Tracker {
             }
             self.remember(percussion.attack);
         }
-        self.tick(beat)
+        let (mut rhythm, raw) = self.tick(beat);
+        if self.offline {
+            return (rhythm, raw);
+        }
+        let pulse = self.alignment.update(level, self.rate, &mut rhythm, raw);
+        (rhythm, pulse)
     }
 
     fn has_midpoints(&self) -> bool {
@@ -483,5 +583,237 @@ impl Atmosphere {
             brightness: self.brightness,
             intensity: self.intensity,
         })
+    }
+}
+// Compare the two possible phases without changing the tempo estimator.
+// One entry per 128 samples. 512 entries cover a 60 BPM beat plus its lead-in.
+struct Accents {
+    history: [f32; 512],
+    cursor: usize,
+    since: usize,
+    pairs: [(f32, f32); 16],
+    count: usize,
+    shifted: bool,
+    half: Option<usize>,
+    previous: f32,
+}
+
+impl Default for Accents {
+    fn default() -> Self {
+        Self {
+            history: [0.; 512],
+            cursor: 0,
+            since: 0,
+            pairs: [(0., 0.); 16],
+            count: 0,
+            shifted: false,
+            half: None,
+            previous: 0.,
+        }
+    }
+}
+
+impl Accents {
+    fn rise(&self, age: usize, rate: f32) -> f32 {
+        let level = |i: usize| self.history[self.cursor.wrapping_sub(i) & 511];
+        let start = age + (rate * 0.04) as usize;
+        let n = (rate * 0.06) as usize;
+        let base = (start..start + n).map(level).sum::<f32>() / n as f32;
+        let peak = (age - (rate * 0.06) as usize..start)
+            .map(|i| (level(i) + level(i + 1) + level(i + 2)) / 3.)
+            .fold(0., f32::max);
+        (peak - base).max(0.)
+    }
+
+    fn update(&mut self, level: f32, rate: f32, rhythm: &mut Option<Rhythm>, beat: bool) -> bool {
+        self.cursor = (self.cursor + 1) & 511;
+        self.history[self.cursor] = level;
+        self.since = self.since.saturating_add(1);
+        let Some(r) = rhythm else {
+            self.count = 0;
+            self.since = 0;
+            self.shifted = false;
+            self.half = None;
+            self.previous = 0.;
+            return false;
+        };
+        let crossing = self.previous < 0.5 && r.phase >= 0.5;
+        self.previous = r.phase;
+        let mut emit = if self.shifted { crossing } else { beat };
+        if beat {
+            let span = std::mem::take(&mut self.since);
+            let period = 60. * rate / r.bpm;
+            if !(rate * 0.30..=rate * 1.05).contains(&(span as f32))
+                || (span as f32 - period).abs() > period * 0.05
+            {
+                self.count = 0;
+                self.shifted = false;
+                self.half = None;
+            } else {
+                self.pairs[self.count % 16] = (self.rise(span, rate), self.rise(span / 2, rate));
+                self.count += 1;
+                if self.count >= 16 {
+                    let (mut on, mut off, mut wins) = (0., 0., 0);
+                    for &(a, b) in &self.pairs {
+                        let (a, b) = if self.shifted { (b, a) } else { (a, b) };
+                        on += a;
+                        off += b;
+                        wins += usize::from(b > a + 0.005);
+                    }
+                    // A double-time lock needs eight alternating pairs of
+                    // accents. Never halve a grid on the strength of a fill.
+                    if !self.shifted && r.bpm >= 124. {
+                        let mut votes = [0; 2];
+                        for pair in self.pairs.chunks_exact(2) {
+                            for i in 0..2 {
+                                if pair[i].0 > 0.04 + 4. * pair[1 - i].0 {
+                                    votes[i] += 1;
+                                }
+                            }
+                        }
+                        self.half = (0..2)
+                            .find(|&i| votes[i] >= 7 || (self.half == Some(i) && votes[i] >= 5));
+                    } else {
+                        self.half = None;
+                    }
+                    if wins >= MIN_WINS && off > on * MIN_RATIO {
+                        // Skip one pulse at the transition to avoid a double flash.
+                        self.half = None;
+                        self.shifted = !self.shifted;
+                        self.count = 0;
+                        emit = false;
+                    }
+                }
+            }
+        }
+        if let Some(strong) = self.half {
+            let weak = self.count % 2 != strong;
+            r.bpm *= 0.5;
+            r.phase = (r.phase + if weak { 1. } else { 0. }) * 0.5;
+            emit &= !weak;
+        } else if self.shifted {
+            r.phase = (r.phase + 0.5).fract();
+        }
+        emit
+    }
+}
+const MIN_WINS: usize = 12;
+const MIN_RATIO: f32 = 1.35;
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::{Accents, Rhythm};
+
+    #[test]
+    fn repeated_midpoints_shift_phase_without_double_flashes() {
+        let mut grid = Accents::default();
+        let mut last = None;
+        for hop in 0..25 * 180 {
+            let mut r = Some(Rhythm {
+                bpm: 120.,
+                phase: (hop % 180) as f32 / 180.,
+                confidence: 1.,
+            });
+            let loud = hop % 180 == 90;
+            if grid.update(if loud { 0.8 } else { 0. }, 360., &mut r, hop % 180 == 0) {
+                if let Some(prev) = last {
+                    assert!(hop - prev >= 180);
+                }
+                last = Some(hop);
+            }
+        }
+        assert_eq!(last, Some(24 * 180 + 90));
+        grid.update(0., 360., &mut None, false);
+        assert!(!grid.shifted);
+    }
+
+    #[test]
+    fn alternating_accents_reject_double_time_and_recover() {
+        let mut grid = Accents::default();
+        for hop in 0..48 * 144 {
+            let mut r = Some(Rhythm {
+                bpm: 150.,
+                phase: (hop % 144) as f32 / 144.,
+                confidence: 1.,
+            });
+            let strong = hop % 288 == 0 || (hop >= 24 * 144 && hop % 144 == 0);
+            let pulse = grid.update(if strong { 0.8 } else { 0. }, 360., &mut r, hop % 144 == 0);
+            if (18 * 144..24 * 144).contains(&hop) {
+                assert_eq!(r.unwrap().bpm, 75.);
+                assert_eq!(pulse, hop % 288 == 0);
+            }
+            if hop >= 42 * 144 {
+                assert_eq!(r.unwrap().bpm, 150.);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod filtered_tests {
+    use super::{FilteredAttacks, Percussion, Tracker};
+
+    #[test]
+    fn filtered_grid_needs_distributed_attacks_and_yields_to_full_band_audio() {
+        for rate in [44100, 48000] {
+            let dt = 512. / rate as f32;
+            let period = (0.5 / dt).round() as usize;
+            let mut tracker = Tracker::new(rate);
+            let mut detector = FilteredAttacks::default();
+            let percussion = Percussion::default();
+            let mut beats = 0;
+            for i in 0..period * 4 * 20 {
+                let mut bins = [0.; 1025];
+                if i % (period * 4) == 0 {
+                    bins[40..52].fill(0.006);
+                    bins[96..108].fill(0.0005);
+                }
+                let (r, beat) = detector.advance(
+                    &mut tracker,
+                    (i % 4 == 0).then_some(&bins),
+                    &percussion,
+                    0.,
+                    dt,
+                    (None, false),
+                );
+                if beat {
+                    beats += 1;
+                    assert!((r.unwrap().bpm - 120.).abs() < 2.);
+                }
+            }
+            assert!(beats >= 15);
+            let mut bins = [0.; 1025];
+            bins[220] = 0.01;
+            assert_eq!(
+                detector.advance(
+                    &mut tracker,
+                    Some(&bins),
+                    &percussion,
+                    0.,
+                    dt,
+                    (None, false)
+                ),
+                (None, false)
+            );
+            assert!(!detector.running);
+            assert_eq!(tracker.period, 0.);
+        }
+    }
+
+    #[test]
+    fn narrow_harmonics_and_broadband_audio_do_not_activate_reserve() {
+        let mut d = FilteredAttacks::default();
+        for i in 0..400 {
+            let mut bins = [0.; 1025];
+            if i % 40 == 0 {
+                bins[96..108].fill(0.0005);
+                bins[40..43].copy_from_slice(&[0.05, 0.1, 0.05]);
+                if i >= 200 {
+                    bins[30..60].fill(0.01);
+                    bins[180] = 0.01;
+                }
+            }
+            assert!(!d.update(&bins, 512. / 48000.));
+        }
     }
 }

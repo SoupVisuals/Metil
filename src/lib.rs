@@ -120,10 +120,14 @@ pub struct Analyzer {
     bands: Bands,
     detector: Detector,
     tracker: music::Tracker,
+    reserve: music::Tracker,
+    last_from_reserve: bool,
+    filtered: music::FilteredAttacks,
     percussion: music::Percussion,
     atmosphere: music::Atmosphere,
     spectrum_dt: f32,
     phase: usize,
+    hop_energy: f32,
     latest: Snapshot,
     snapshots: Input<Snapshot>,
     events: Producer<Onset>,
@@ -150,10 +154,14 @@ impl Analyzer {
                 bands: Bands::new(sample_rate),
                 detector: Detector::new(sample_rate),
                 tracker: music::Tracker::new(sample_rate),
+                reserve: music::Tracker::new(sample_rate),
+                last_from_reserve: false,
+                filtered: Default::default(),
                 percussion: Default::default(),
                 atmosphere: Default::default(),
                 spectrum_dt: 512. / sample_rate as f32,
                 phase: 0,
+                hop_energy: 0.,
                 latest,
                 snapshots: input,
                 events: producer,
@@ -168,8 +176,12 @@ impl Analyzer {
         self.long.reset();
         self.detector.reset();
         self.tracker.reset();
+        self.reserve.reset();
+        self.last_from_reserve = false;
+        self.filtered = Default::default();
         self.percussion = Default::default();
         self.atmosphere = Default::default();
+        self.hop_energy = 0.;
         self.phase = 0;
         self.latest = Snapshot {
             generation: self.latest.generation.wrapping_add(1),
@@ -203,6 +215,7 @@ impl Analyzer {
             for &x in frame {
                 peak = peak.max(x.abs());
                 sum += f64::from(x) * f64::from(x);
+                self.hop_energy += x * x;
             }
             self.short.push(frame);
             self.long.push(frame);
@@ -219,11 +232,34 @@ impl Analyzer {
                     self.detector.high_flux,
                     self.spectrum_dt * 0.25,
                 );
-                let (rhythm, beat) = self.tracker.advance(percussion, &self.percussion);
+                let level =
+                    (std::mem::take(&mut self.hop_energy) / (128 * self.channels) as f32).sqrt();
+                let primary = self
+                    .tracker
+                    .advance(percussion, &self.percussion, level, false);
+                let (rhythm, beat) = self.filtered.advance(
+                    &mut self.reserve,
+                    long,
+                    &self.percussion,
+                    level,
+                    self.spectrum_dt,
+                    primary,
+                );
                 self.latest.rhythm = rhythm;
                 if beat {
-                    self.latest.beat_count += 1;
-                    self.latest.last_beat_frame = Some(first_frame + index as u64);
+                    let frame = first_frame + index as u64;
+                    let from_reserve = primary.0.is_none();
+                    // Only suppress duplicates across a handover. The primary
+                    // grid retains its own timing through tempo changes.
+                    let duplicate = from_reserve != self.last_from_reserve
+                        && self.latest.last_beat_frame.is_some_and(|last| {
+                            (frame - last) as f32 * (self.spectrum_dt / 512.) < 0.18
+                        });
+                    if !duplicate {
+                        self.last_from_reserve = from_reserve;
+                        self.latest.beat_count += 1;
+                        self.latest.last_beat_frame = Some(frame);
+                    }
                 }
                 if triggered {
                     let event = Onset {

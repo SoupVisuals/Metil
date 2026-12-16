@@ -179,3 +179,38 @@ fn a_later_fragment_supplies_the_clock_for_the_opening_attacks() {
         assert_eq!(f.rhythm.unwrap().bpm, 150.);
     }
 }
+
+#[test]
+fn sustained_offbeat_accents_realign_the_grid_but_a_fill_does_not() {
+    for sustained in [true, false] {
+        let blocks = (0..STEP * 65)
+            .map(|i| {
+                let accent = i % STEP == STEP / 2 && (sustained || i / STEP == 8);
+                Snapshot {
+                    end_frame: Some(((i + 1) * HOP) as u64),
+                    last_beat_frame: Some((i / STEP * STEP * HOP) as u64),
+                    rms: if accent { 0.5 } else { 0.02 },
+                    rhythm: Some(Rhythm {
+                        bpm: 150.,
+                        confidence: 0.95,
+                        phase: (i % STEP) as f32 / STEP as f32,
+                    }),
+                    ..Snapshot::default()
+                }
+            })
+            .collect();
+        let track = Track::from_blocks(blocks, vec![], RATE as u32, 1).unwrap();
+        let cues = analyze_context(&[&track]).unwrap();
+        let events: Vec<_> = cues
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.beat.map(|b| i * HOP + b as usize))
+            .collect();
+        assert_eq!(events.len(), if sustained { 64 } else { 65 });
+        assert_eq!(events[0], if sustained { STEP * HOP / 2 } else { 0 });
+        assert!(events.windows(2).all(|w| w[1] - w[0] == STEP * HOP));
+        let within_block = (HOP - 1) as f32 / (STEP * HOP) as f32;
+        let expected = within_block + if sustained { 0.5 } else { 0. };
+        assert!((cues[STEP].rhythm.unwrap().phase - expected).abs() < 1e-5);
+    }
+}

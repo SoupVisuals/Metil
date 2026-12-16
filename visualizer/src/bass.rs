@@ -103,3 +103,57 @@ mod tests {
         assert!(at(36.5) > 0.55 && at(37.2) < 0.2 && at(37.7) > 0.65);
     }
 }
+
+// Independent envelopes keep a bright subdivision from resetting a kick.
+// These are band-based proxies, not source separation.
+#[derive(Default)]
+struct Transient {
+    last: f32,
+    floor: f32,
+    peak: f32,
+}
+
+impl Transient {
+    fn sample(&mut self, value: f32, dt: f32, release: f32) -> f32 {
+        let rise = (value - self.last).max(0.);
+        self.last = value;
+        self.floor += (rise - self.floor) * (1. - (-dt / 0.35).exp());
+        let strength = ((rise - 2. * self.floor) / (0.015 + 4. * self.floor)).clamp(0., 1.);
+        self.peak = strength.max(self.peak * (-dt / release).exp());
+        self.peak
+    }
+}
+
+#[derive(Default)]
+pub struct Percussion {
+    low: Transient,
+    body: Transient,
+    noise: Transient,
+    treble: Transient,
+}
+
+impl Percussion {
+    pub fn accent(&mut self, spectrum: &[f32; 32], dt: f32) -> f32 {
+        let peak = |bins: &[f32]| bins.iter().copied().fold(0., f32::max);
+        let kick = self.low.sample(peak(&spectrum[1..4]), dt, 0.09);
+        let body = self.body.sample(peak(&spectrum[5..12]), dt, 0.06);
+        let noise = self.noise.sample(peak(&spectrum[17..25]), dt, 0.05);
+        let hat = self.treble.sample(peak(&spectrum[26..]), dt, 0.035);
+        let snare = (body * noise).sqrt();
+        (0.65 * kick + 0.45 * snare + 0.08 * hat).min(1.)
+    }
+}
+
+#[test]
+fn isolated_hat_does_not_mask_the_next_kick() {
+    let mut p = Percussion::default();
+    let mut bins = [0.; 32];
+    bins[28] = 0.4;
+    assert!(p.accent(&bins, 0.016) < 0.1);
+    bins[2] = 0.2;
+    assert!(p.accent(&bins, 0.016) > 0.6);
+    for _ in 0..60 {
+        p.accent(&bins, 0.016);
+    }
+    assert!(p.accent(&bins, 0.016) < 0.01);
+}

@@ -62,6 +62,7 @@ pub fn analyze_context(tracks: &[&Track]) -> Result<Vec<Cue>, crate::Error> {
     restore_history(&mut data, rate);
     correct_octave(&mut data, rate);
     repair(&mut data, rate);
+    align_accents(&mut data, rate);
     describe(&mut data, rate);
     Ok(data.into_iter().map(|f| f.cue).collect())
 }
@@ -229,6 +230,67 @@ fn correct_octave(data: &mut [Feature], rate: usize) {
                     f.cue.beat = Some((mid % HOP) as u16);
                 }
             }
+        }
+    }
+}
+
+// A regular accompaniment can lock the tracker halfway between strong beats.
+// Compare broadband rises over a whole stable run, including the quiet lead-in.
+fn align_accents(data: &mut [Feature], rate: usize) {
+    let beats: Vec<_> = data
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.cue.beat.map(|b| i * HOP + b as usize))
+        .collect();
+    // Require at least 12 bars of 4/4 before replacing an established phase.
+    const MIN_INTERVALS: usize = 48;
+    let mut start = 0;
+    while start + MIN_INTERVALS < beats.len() {
+        let period = beats[start + 1] - beats[start];
+        let mut end = start + 1;
+        while end + 1 < beats.len() && (beats[end + 1] - beats[end]).abs_diff(period) <= period / 20
+        {
+            end += 1;
+        }
+        let run = &beats[start..=end];
+        start = end;
+        if run.len() <= MIN_INTERVALS || period < rate / 3 || period > rate {
+            continue;
+        }
+        let rise = |pos: usize| {
+            let slice = &data[(pos - rate / 10) / HOP..(pos + rate / 16) / HOP];
+            let (before, after) = slice.split_at(rate * 6 / 100 / HOP);
+            let base = before.iter().map(|f| f.rms).sum::<f32>() / before.len() as f32;
+            (after
+                .windows(2)
+                .map(|w| (w[0].rms + w[1].rms) * 0.5)
+                .fold(0., f32::max)
+                - base)
+                .max(0.)
+        };
+        let mut on = 0.;
+        let mut off = 0.;
+        let mut wins = 0;
+        for w in run[1..].windows(2) {
+            let a = rise(w[0]);
+            let b = rise((w[0] + w[1]) / 2);
+            on += a;
+            off += b;
+            wins += usize::from(b > a + 0.005);
+        }
+        if off < 1.15 * on || wins * 20 < (run.len() - 2) * 11 {
+            continue;
+        }
+        start += 1; // The last anchor also belongs to the corrected run.
+        for f in &mut data[run[0] / HOP..=run[run.len() - 1] / HOP] {
+            f.cue.beat = None;
+            if let Some(r) = &mut f.cue.rhythm {
+                r.phase = (r.phase + 0.5).fract();
+            }
+        }
+        for w in run.windows(2) {
+            let mid = (w[0] + w[1]) / 2;
+            data[mid / HOP].cue.beat = Some((mid % HOP) as u16);
         }
     }
 }

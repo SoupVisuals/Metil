@@ -178,6 +178,7 @@ pub struct Player {
     _stream: cpal::Stream,
     clock: Arc<Clock>,
     track: Track,
+    pub position: u64,
     epoch: Instant,
     preview: Vec<f32>,
     pub buildup: f32,
@@ -261,6 +262,7 @@ impl Player {
             _stream: stream,
             clock,
             track,
+            position: 0,
             preview: buildup,
             buildup: 0.,
             epoch,
@@ -272,6 +274,11 @@ impl Player {
                 .to_string_lossy()
                 .into_owned(),
         })
+    }
+    pub fn upcoming(&self, lead: u32, count: u64) -> bool {
+        let frame =
+            (self.position + lead as u64 * self.rate as u64 / 1000).min(self.track.frames() - 1);
+        self.track.at(frame).is_some_and(|s| s.beat_count > count)
     }
     pub fn replay(&mut self) {
         self.hit = true;
@@ -295,6 +302,7 @@ impl Player {
         }
         let frame = ((now - start) as u128 * self.rate as u128 / 1_000_000_000) as u64;
         let pos = frame.min(submitted);
+        self.position = pos;
         self.buildup = self
             .preview
             .get(pos as usize / metil::cache::HOP)

@@ -18,3 +18,7 @@ triple_buffer = "8"
 
 [features]
 cache = ["dep:blake3"]
+
+[[example]]
+name = "calibration"
+required-features = ["cache"]
