@@ -63,6 +63,7 @@ pub fn analyze_context(tracks: &[&Track]) -> Result<Vec<Cue>, crate::Error> {
     correct_octave(&mut data, rate);
     repair(&mut data, rate);
     align_accents(&mut data, rate);
+    stabilize(&mut data, rate);
     describe(&mut data, rate);
     Ok(data.into_iter().map(|f| f.cue).collect())
 }
@@ -268,6 +269,37 @@ fn align_accents(data: &mut [Feature], rate: usize) {
                 - base)
                 .max(0.)
         };
+        // A long, stable 3:2 mismatch can be corrected back to its first
+        // shared pulse. Leave the edges on the original clock.
+        if period * 3 <= rate * 2 {
+            let triples = run[3..]
+                .windows(2)
+                .take((run.len() - 4) / 3 * 3)
+                .map(|w| (rise(w[0]), rise((w[0] + w[1]) / 2)));
+            if let Some(j) = crate::music::triple_accent(triples) {
+                for group in run[(j * 2) % 3..].windows(4).step_by(3) {
+                    let left = group[0];
+                    let right = group[3];
+                    let mid = (left + right) / 2;
+                    let p = (right - left) as f32 / 2.;
+                    for (offset, f) in data[left / HOP..right / HOP].iter_mut().enumerate() {
+                        let frame = (left / HOP + offset + 1) * HOP - 1;
+                        f.cue.beat = if frame / HOP == left / HOP {
+                            Some((left % HOP) as u16)
+                        } else if frame / HOP == mid / HOP {
+                            Some((mid % HOP) as u16)
+                        } else {
+                            None
+                        };
+                        if let Some(r) = &mut f.cue.rhythm {
+                            r.bpm = 60. * rate as f32 / p;
+                            r.phase = ((frame - left) as f32 / p).fract();
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let mut on = 0.;
         let mut off = 0.;
         let mut wins = 0;
@@ -425,6 +457,149 @@ fn describe(data: &mut [Feature], rate: usize) {
             && target - i <= second
         {
             f.cue.buildup = 1. - (target - i) as f32 / second as f32;
+        }
+    }
+}
+
+// Estimate a common clock only for long passages with periodic RMS rises.
+// This FFT runs on the downsampled envelope in the context worker.
+fn stabilize(data: &mut [Feature], rate: usize) {
+    let step = 2 * HOP;
+    if data.len() < rate * 40 / HOP || data.len() > 131072 {
+        return;
+    }
+    let beats: Vec<_> = data
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.cue.beat.map(|b| i * HOP + b as usize))
+        .collect();
+    if beats.len() < 60 {
+        return;
+    }
+    // Leave a coherent clock alone even if the loudest peaks are syncopated.
+    let span = (beats[beats.len() - 1] - beats[0]) as f64 / (beats.len() - 1) as f64;
+    let regular = beats
+        .iter()
+        .enumerate()
+        .filter(|&(i, t)| ((*t - beats[0]) as f64 - i as f64 * span).abs() < span * 0.08)
+        .count();
+    if regular * 10 >= beats.len() * 9 {
+        return;
+    }
+    let n = (data.len() * 2).next_power_of_two();
+    let mut envelope = vec![0f32; n];
+    let mut previous = [0.; 2];
+    for (i, pair) in data.chunks_exact(2).enumerate() {
+        let rms = (pair[0].rms + pair[1].rms) * 0.5;
+        envelope[i] = (rms - previous[i % 2]).max(0.);
+        previous[i % 2] = rms;
+    }
+    let total: f32 = envelope.iter().sum();
+    if total < 1. {
+        return;
+    }
+    let fft = realfft::RealFftPlanner::new().plan_fft_forward(n);
+    let mut spectrum = fft.make_output_vec();
+    fft.process(&mut envelope, &mut spectrum).unwrap();
+    let unit = 60. * rate as f64 / (step * n) as f64;
+    let strength = |i: usize| spectrum[i].norm() / total;
+    let mut best = 0.16;
+    let mut clock = None;
+    for i in (60. / unit).ceil() as usize..=(184. / unit) as usize {
+        let peak = strength(i);
+        if peak < 0.10 || peak < strength(i - 1) || peak <= strength(i + 1) {
+            continue;
+        }
+        // A comparable double-time peak makes the phase ambiguous.
+        if i as f64 * unit < 92. && strength(2 * i) > 0.75 * peak {
+            continue;
+        }
+        let l = strength(i - 1);
+        let r = strength(i + 1);
+        let shift = 0.5 * (r - l) / (2. * peak - l - r);
+        let period = 60. * rate as f64 / ((i as f64 + shift as f64) * unit);
+        let support = beats
+            .windows(2)
+            .filter(|w| (((w[1] - w[0]) as f64 / period) - 1.).abs() < 0.04)
+            .count() as f32
+            / (beats.len() - 1) as f32;
+        let score = peak * (0.3 + support) + 0.2 * strength(2 * i);
+        if support > 0.40 && score > best {
+            best = score;
+            clock = Some((period, i, shift));
+        }
+    }
+    let Some((period, i, shift)) = clock else {
+        return;
+    };
+    // Interpolate phase between FFT bins after unwrapping the angle.
+    let near = if shift < 0. { i - 1 } else { i + 1 };
+    let angle = spectrum[i].arg() + shift.abs() * (spectrum[near] * spectrum[i].conj()).arg();
+    let anchor = -angle as f64 / std::f64::consts::TAU * period;
+    let offset = |frame: usize| {
+        let cycles = (frame as f64 - anchor) / period;
+        (cycles - cycles.round()) * period
+    };
+    let aligned = beats
+        .iter()
+        .filter(|&&t| offset(t).abs() < rate as f64 * 0.07)
+        .count();
+    if aligned * 10 < beats.len() * 3 || aligned * 10 > beats.len() * 9 {
+        return;
+    }
+    // Retain gaps, handovers and explicit tempo changes. Only regularize
+    // consecutive beats close to the same tempo.
+    let mut start = 0;
+    while start + 1 < beats.len() {
+        let mut end = start;
+        while end + 1 < beats.len()
+            && ((beats[end + 1] - beats[end]) as f64 / period - 1.).abs() < 0.065
+        {
+            end += 1;
+        }
+        let prior = start.checked_sub(1).map(|k| beats[k]);
+        let run = &beats[start..=end];
+        start = end + 1;
+        if run.len() < 12 {
+            continue;
+        }
+        let first = run[0];
+        let last = run[run.len() - 1];
+        let begin = first as f64 - offset(first);
+        let begin = if begin.abs() < HOP as f64 { 0. } else { begin };
+        let finish = last as f64 - offset(last);
+        if begin < 0. || finish >= (data.len() - 1) as f64 * HOP as f64 {
+            continue;
+        }
+        if prior.is_some_and(|t| begin - (t as f64) < 0.65 * period)
+            || beats
+                .get(end + 1)
+                .is_some_and(|&t| t as f64 - finish < 0.65 * period)
+        {
+            continue;
+        }
+        let left = first.min(begin.round() as usize) / HOP;
+        let right = last.max(finish.round() as usize) / HOP;
+        if data[left..=right]
+            .iter()
+            .filter(|f| f.cue.beat.is_some())
+            .count()
+            != run.len()
+        {
+            continue;
+        }
+        for (j, f) in data[left..=right].iter_mut().enumerate() {
+            f.cue.beat = None;
+            if let Some(r) = &mut f.cue.rhythm {
+                r.phase =
+                    ((((left + j + 1) * HOP - 1) as f64 - anchor) / period).rem_euclid(1.) as f32;
+                r.bpm = (60. * rate as f64 / period) as f32;
+            }
+        }
+        let count = ((finish - begin) / period).round() as usize;
+        for k in 0..=count {
+            let frame = (begin + k as f64 * period).round() as usize;
+            data[frame / HOP].cue.beat = Some((frame % HOP) as u16);
         }
     }
 }

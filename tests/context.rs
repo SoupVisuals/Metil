@@ -214,3 +214,93 @@ fn sustained_offbeat_accents_realign_the_grid_but_a_fill_does_not() {
         assert!((cues[STEP].rhythm.unwrap().phase - expected).abs() < 1e-5);
     }
 }
+
+#[test]
+fn steady_audio_corrects_gradual_drift_without_filling_a_break() {
+    let mut last = None;
+    let mut next = 0;
+    let mut count = 0;
+    let blocks = (0..11200)
+        .map(|i| {
+            let silent = (5000..6000).contains(&i);
+            if i == next {
+                if !silent {
+                    last = Some((i * HOP) as u64);
+                }
+                count += 1;
+                next = 100 * count + count / 3;
+            }
+            Snapshot {
+                end_frame: Some(((i + 1) * HOP) as u64),
+                last_beat_frame: last,
+                rms: if silent {
+                    0.
+                } else if i % 100 < 2 {
+                    0.35
+                } else {
+                    0.02
+                },
+                rhythm: (!silent).then_some(Rhythm {
+                    bpm: 112.1,
+                    phase: 0.,
+                    confidence: 0.9,
+                }),
+                ..Snapshot::default()
+            }
+        })
+        .collect();
+    let track = Track::from_blocks(blocks, vec![], RATE as u32, 1).unwrap();
+    let cues = analyze_context(&[&track]).unwrap();
+    let mut pulses = 0;
+    for (i, c) in cues.iter().enumerate() {
+        if let Some(b) = c.beat {
+            let frame = i * HOP + b as usize;
+            let step = 100 * HOP;
+            assert!(
+                frame.abs_diff((frame + step / 2) / step * step) < 2 * HOP,
+                "{frame}"
+            );
+            assert!(!(5000..6000).contains(&i));
+            pulses += 1;
+        }
+    }
+    assert_eq!(pulses, 102);
+}
+
+#[test]
+fn compound_grid_preserves_the_shared_anchors() {
+    const INTERVAL: usize = 80;
+    for offset in 0..3 {
+        let blocks = (0..INTERVAL * 73)
+            .map(|i| {
+                let half = i / (INTERVAL / 2);
+                let accent = half % 3 == offset && i % (INTERVAL / 2) < 2;
+                Snapshot {
+                    end_frame: Some(((i + 1) * HOP) as u64),
+                    last_beat_frame: Some((i / INTERVAL * INTERVAL * HOP) as u64),
+                    rms: if accent { 0.45 } else { 0.01 },
+                    rhythm: Some(Rhythm {
+                        bpm: 140.625,
+                        phase: (i % INTERVAL) as f32 / INTERVAL as f32,
+                        confidence: 0.95,
+                    }),
+                    ..Snapshot::default()
+                }
+            })
+            .collect();
+        let track = Track::from_blocks(blocks, vec![], RATE as u32, 1).unwrap();
+        let cues = analyze_context(&[&track]).unwrap();
+        for (i, c) in cues
+            .iter()
+            .enumerate()
+            .take(69 * INTERVAL)
+            .skip(3 * INTERVAL)
+        {
+            assert_eq!(
+                c.beat.is_some(),
+                i % (3 * INTERVAL / 2) == offset * INTERVAL / 2
+            );
+            assert!((c.rhythm.unwrap().bpm - 93.75).abs() < 0.01);
+        }
+    }
+}

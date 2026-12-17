@@ -18,6 +18,7 @@ fn main() {
             "../src/lib.rs",
             "../src/fft.rs",
             "../src/music.rs",
+            "../src/music/correlation.rs",
             "../src/onset.rs",
             "../src/cache.rs",
             "../src/cache/context.rs",

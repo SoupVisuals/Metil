@@ -120,6 +120,7 @@ pub struct Analyzer {
     bands: Bands,
     detector: Detector,
     tracker: music::Tracker,
+    correlation: music::Correlation,
     reserve: music::Tracker,
     last_from_reserve: bool,
     filtered: music::FilteredAttacks,
@@ -154,6 +155,7 @@ impl Analyzer {
                 bands: Bands::new(sample_rate),
                 detector: Detector::new(sample_rate),
                 tracker: music::Tracker::new(sample_rate),
+                correlation: Default::default(),
                 reserve: music::Tracker::new(sample_rate),
                 last_from_reserve: false,
                 filtered: Default::default(),
@@ -176,6 +178,7 @@ impl Analyzer {
         self.long.reset();
         self.detector.reset();
         self.tracker.reset();
+        self.correlation = Default::default();
         self.reserve.reset();
         self.last_from_reserve = false;
         self.filtered = Default::default();
@@ -224,6 +227,7 @@ impl Analyzer {
                 let short = self.short.magnitudes();
                 let (strength, triggered) = self.detector.update(short);
                 self.latest.attack = strength;
+                self.tracker.observe_flux(&mut self.correlation, strength);
                 let long = (self.phase == 512).then(|| self.long.magnitudes());
                 let percussion = self.percussion.advance(
                     short,

@@ -1,4 +1,6 @@
 use crate::{Mood, Rhythm};
+mod correlation;
+pub(crate) use correlation::Correlation;
 
 /// Independent percussion input. A vocal onset must not consume the cooldown
 /// of a quieter kick arriving a few milliseconds later.
@@ -183,6 +185,7 @@ impl Percussion {
 #[derive(Default)]
 pub(crate) struct Tracker {
     rate: f32,
+    proposal: Option<f32>,
     // Ages in FFT hops keep the clock precise even for long streams.
     ages: [u16; 32],
     accents: [f32; 32],
@@ -192,6 +195,10 @@ pub(crate) struct Tracker {
     confidence: f32,
     since_match: f32,
     previous_period: f32,
+    confirmed: u32,
+    challenger: f32,
+    challenge_age: f32,
+    tracked: u8,
     alignment: Accents,
     pub offline: bool,
 }
@@ -216,6 +223,47 @@ impl Tracker {
             rate: self.rate,
             ..Self::default()
         };
+    }
+
+    pub fn observe_flux(&mut self, ac: &mut Correlation, flux: f32) {
+        if self.offline {
+            return;
+        }
+        self.proposal = ac
+            .update(flux, self.rate, self.period)
+            .filter(|e| e.strength > 0.42 && e.current < e.strength * 0.55)
+            .map(|e| e.period);
+    }
+
+    // Only propose a switch at an attack. Existing grouping logic handles
+    // 3:2 and 2:1 aliases, which can be strong peaks even at the right tempo.
+    fn correlated_period(&self) -> Option<f32> {
+        let p = self.proposal?;
+        if self.period == 0. {
+            // Only recover a previously established clock across a short gap.
+            if (p - self.previous_period).abs() > 0.04 * p {
+                return None;
+            }
+        } else {
+            let ratio = p / self.period;
+            if (ratio - 1.).abs() <= 0.12
+                || [1.5, 2.].iter().any(|&k| (ratio - k).abs() <= 0.04 * k)
+            {
+                return None;
+            }
+        }
+        let hits = (1..=6)
+            .filter(|&k| {
+                self.ages[..self.len]
+                    .iter()
+                    .any(|&age| (age as f32 - k as f32 * p).abs() < self.rate * 0.032)
+            })
+            .count();
+        (hits >= 4).then_some(p)
+    }
+
+    fn support(&self) -> u32 {
+        ((self.confirmed >> 1) & 0xffff).count_ones()
     }
 
     // A regular roll can support several grids. Use repeated accents
@@ -397,6 +445,7 @@ impl Tracker {
         level: f32,
         filtered: bool,
     ) -> (Option<Rhythm>, bool) {
+        self.challenge_age += 1.;
         self.elapsed += 1.;
         self.since_match += 1.;
         for age in &mut self.ages[..self.len] {
@@ -423,6 +472,9 @@ impl Tracker {
                 self.previous_period = self.period;
             }
             self.period = 0.;
+            self.tracked = 0;
+            self.confirmed = 0;
+            self.challenger = 0.;
         }
         if self.len == 0 {
             self.previous_period = 0.;
@@ -443,16 +495,49 @@ impl Tracker {
             self.since_match = 0.;
         }
         if onset {
+            // A subdivision can occasionally agree with a false clock for
+            // minutes. Reacquire only when few recent pulses have support
+            // and a substantially different grid has repeated evidence.
+            let mut candidate = None;
             if self.period == 0. {
-                if let Some((period, quality)) = self.candidate() {
-                    self.period = period;
-                    self.confidence = quality.max(0.6);
-                    self.since_match = 0.;
-                    let upbeat = self.stronger_between(period, 0.16);
-                    self.elapsed = if upbeat { period * 0.5 } else { 0. };
-                    beat = !upbeat;
+                candidate = self
+                    .candidate()
+                    .or_else(|| self.correlated_period().map(|p| (p, 0.7)));
+            } else if self.tracked >= 12
+                && self.support() <= 6
+                && self.since_match > self.period * 1.5
+                && let Some(p) = self.correlated_period()
+            {
+                candidate = Some((p, 0.75));
+                self.alignment = Accents::default();
+            } else if self.tracked >= 16
+                && self.support() <= 5
+                && self.since_match > self.period * 1.5
+                && let Some((p, q)) = self.candidate()
+                && q >= 0.68
+                && (self.period - p).abs() > 0.15 * self.period
+            {
+                // Compare estimates from separate attacks, not adjacent FFT peaks.
+                if (p - self.challenger).abs() > p * 0.035 || self.challenge_age > p * 6. {
+                    self.challenger = p;
+                    self.challenge_age = 0.;
+                } else if self.challenge_age >= p * 0.90 {
+                    candidate = Some((p, q));
+                    self.alignment = Accents::default();
                 }
-            } else {
+            }
+            if let Some((period, quality)) = candidate {
+                let early = self.period > 0. && self.elapsed < self.rate * 0.24;
+                self.challenger = 0.;
+                self.confirmed = 0;
+                self.tracked = 0;
+                self.period = period;
+                self.confidence = quality.max(0.6);
+                self.since_match = 0.;
+                let upbeat = self.stronger_between(period, 0.16);
+                self.elapsed = if upbeat { period * 0.5 } else { 0. };
+                beat = !upbeat && !early;
+            } else if self.period > 0. {
                 // A single matched attack can confirm an established grid.
                 // Nudge phase faster than tempo so jitter cannot halve the BPM.
                 let error = if self.elapsed > self.period * 0.5 {
@@ -487,6 +572,20 @@ impl Tracker {
             self.remember(percussion.attack);
         }
         let (mut rhythm, raw) = self.tick(beat);
+        if raw {
+            self.confirmed <<= 1;
+            self.tracked = self.tracked.saturating_add(1);
+        }
+        if self.period > 0. && self.since_match == 0. {
+            // Bit zero is reserved for an attack ahead of the next pulse.
+            // Once the clock wraps it moves to bit one, where a slightly
+            // late transient can confirm the same pulse only once.
+            self.confirmed |= if self.elapsed > self.period * 0.5 {
+                1
+            } else {
+                2
+            };
+        }
         if self.offline {
             return (rhythm, raw);
         }
@@ -585,6 +684,65 @@ impl Atmosphere {
         })
     }
 }
+
+// The tempo estimator can lock onto every second subdivision in compound
+// meter. Require a repeating accent every third subdivision before switching.
+// Each input pair contains rises at a pulse and its following midpoint.
+pub(crate) fn triple_accent(pairs: impl Iterator<Item = (f32, f32)>) -> Option<usize> {
+    let mut sums = [0.; 3];
+    let mut binary = [0.; 2];
+    let mut wins = [0; 3];
+    let mut group = [0.; 3];
+    let mut groups = 0;
+    for (i, value) in pairs.flat_map(|(a, b)| [a, b]).enumerate() {
+        group[i % 3] = value;
+        if i % 3 == 2 {
+            for j in 0..3 {
+                sums[j] += group[j];
+                binary[(i - 2 + j) % 2] += group[j];
+                if group[j] > 0.005 + group[(j + 1) % 3].max(group[(j + 2) % 3]) {
+                    wins[j] += 1;
+                }
+            }
+            groups += 1;
+        }
+    }
+    (0..3).find(|&j| {
+        groups >= 16
+            && wins[j] * 16 >= groups * 9
+            && sums[j] > 1.5 * sums[(j + 1) % 3].max(sums[(j + 2) % 3])
+            && sums[j] * 1.5 > 1.20 * binary[0].max(binary[1])
+    })
+}
+
+#[derive(Default)]
+struct Compound {
+    pairs: [(f32, f32); 24],
+    count: usize,
+    phase: Option<usize>,
+    last_support: usize,
+    enter: usize,
+}
+
+impl Compound {
+    fn push(&mut self, pair: (f32, f32)) {
+        self.pairs[self.count % 24] = pair;
+        self.count += 1;
+        if self.count >= 24 && self.count.is_multiple_of(3) {
+            let choice = triple_accent(self.pairs.iter().copied());
+            if let Some(j) = choice
+                && (self.phase.is_none() || choice == self.phase)
+            {
+                if self.phase.is_none() {
+                    self.enter = self.count + (j * 2) % 3;
+                }
+                self.phase = Some(j);
+                self.last_support = self.count;
+            }
+        }
+    }
+}
+
 // Compare the two possible phases without changing the tempo estimator.
 // One entry per 128 samples. 512 entries cover a 60 BPM beat plus its lead-in.
 struct Accents {
@@ -595,6 +753,7 @@ struct Accents {
     count: usize,
     shifted: bool,
     half: Option<usize>,
+    compound: Compound,
     previous: f32,
 }
 
@@ -608,6 +767,7 @@ impl Default for Accents {
             count: 0,
             shifted: false,
             half: None,
+            compound: Compound::default(),
             previous: 0.,
         }
     }
@@ -634,6 +794,8 @@ impl Accents {
             self.since = 0;
             self.shifted = false;
             self.half = None;
+            self.compound.count = 0;
+            self.compound.phase = None;
             self.previous = 0.;
             return false;
         };
@@ -649,10 +811,19 @@ impl Accents {
                 self.count = 0;
                 self.shifted = false;
                 self.half = None;
+                self.compound.count = 0;
+                self.compound.phase = None;
             } else {
-                self.pairs[self.count % 16] = (self.rise(span, rate), self.rise(span / 2, rate));
+                let pair = (self.rise(span, rate), self.rise(span / 2, rate));
+                self.pairs[self.count % 16] = pair;
+                if r.bpm >= 90. && !self.shifted && self.half.is_none() {
+                    self.compound.push(pair);
+                } else {
+                    self.compound.count = 0;
+                    self.compound.phase = None;
+                }
                 self.count += 1;
-                if self.count >= 16 {
+                if self.count >= 16 && self.compound.phase.is_none() {
                     let (mut on, mut off, mut wins) = (0., 0., 0);
                     for &(a, b) in &self.pairs {
                         let (a, b) = if self.shifted { (b, a) } else { (a, b) };
@@ -686,7 +857,17 @@ impl Accents {
                 }
             }
         }
-        if let Some(strong) = self.half {
+        if let Some(j) = self.compound.phase {
+            let slot = (self.compound.count * 2 + 3 - j) % 3;
+            if beat && slot == 0 && self.compound.count > self.compound.last_support + 12 {
+                self.compound.phase = None;
+            } else if self.compound.count >= self.compound.enter {
+                // Enter and exit only on a shared pulse, keeping both clocks continuous.
+                emit = (beat && slot == 0) || (crossing && slot == 2);
+                r.bpm *= 2. / 3.;
+                r.phase = ((slot as f32 + 2. * r.phase) / 3.).fract();
+            }
+        } else if let Some(strong) = self.half {
             let weak = self.count % 2 != strong;
             r.bpm *= 0.5;
             r.phase = (r.phase + if weak { 1. } else { 0. }) * 0.5;
@@ -744,6 +925,63 @@ mod alignment_tests {
             }
             if hop >= 42 * 144 {
                 assert_eq!(r.unwrap().bpm, 150.);
+            }
+        }
+    }
+    #[test]
+    fn compound_meter_enters_and_leaves_on_shared_pulses() {
+        for offset in 0..3 {
+            let mut grid = Accents::default();
+            let mut last = None;
+            for hop in 0..84 * 144 {
+                let mut r = Some(Rhythm {
+                    bpm: 150.,
+                    phase: (hop % 144) as f32 / 144.,
+                    confidence: 1.,
+                });
+                let accent = if (9 * 144..48 * 144).contains(&hop) {
+                    hop % 216 == offset * 72
+                } else {
+                    hop % 144 == 0
+                };
+                let pulse =
+                    grid.update(if accent { 0.8 } else { 0. }, 360., &mut r, hop % 144 == 0);
+                if pulse {
+                    if let Some(prev) = last {
+                        assert!([144, 216].contains(&(hop - prev)));
+                    }
+                    last = Some(hop);
+                }
+                if (36 * 144..48 * 144).contains(&hop) {
+                    assert_eq!(r.unwrap().bpm, 100.);
+                    assert_eq!(pulse, hop % 216 == offset * 72);
+                }
+                if hop >= 76 * 144 {
+                    assert_eq!(r.unwrap().bpm, 150.);
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_sparse_old_grid_yields_to_a_persistent_new_tempo() {
+        use super::{Percussion, Tracker};
+        let mut tracker = Tracker::new(48000);
+        let percussion = Percussion {
+            high_mean: 0.02,
+            ..Default::default()
+        };
+        // Both grids share one pulse every two seconds. That is frequent
+        // enough to keep the old high-confidence clock alive indefinitely.
+        for hop in 0..375 * 36 {
+            let old = hop < 375 * 12;
+            let period = if old { 187.5 } else { 150. };
+            let beat = ((hop as f64 / period).round() * period).round() as usize == hop;
+            let (r, _) = tracker.advance(beat, &percussion, if beat { 0.5 } else { 0. }, false);
+            if (375 * 8..375 * 12).contains(&hop) {
+                assert!((r.unwrap().bpm - 120.).abs() < 1.);
+            }
+            if hop > 375 * 30 {
+                assert!((r.unwrap().bpm - 150.).abs() < 1.);
             }
         }
     }
