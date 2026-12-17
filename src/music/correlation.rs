@@ -81,15 +81,14 @@ impl Correlation {
         let mut ac = [0f32; LAGS];
         let mut sum = self.sum;
         let mut power = self.products[0];
-        for lag in 1..LAGS {
+        for (lag, value) in ac.iter_mut().enumerate().skip(1) {
             let a = at(lag - 1);
             let b = at(window + lag - 1);
             sum += b - a;
             power += b * b - a * a;
             let v = power - sum * sum / n;
             if v > n * 1e-6 {
-                ac[lag] =
-                    ((self.products[lag] - self.sum * sum / n) / (variance * v).sqrt()) as f32;
+                *value = ((self.products[lag] - self.sum * sum / n) / (variance * v).sqrt()) as f32;
             }
         }
         let score =

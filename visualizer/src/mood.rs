@@ -23,8 +23,19 @@ pub struct Emotion {
 }
 
 impl Emotion {
+    // Articulation alone cannot distinguish a light motif from sad staccato.
+    // Share the boundary with the radar instead of voting twice.
+    pub fn playful_margin(self) -> f32 {
+        if !self.detached {
+            return -1.;
+        }
+        (self.valence - 0.54)
+            .min(self.arousal - 0.30)
+            .min(0.72 - self.arousal)
+    }
+
     pub fn label(self) -> (&'static str, u32) {
-        if self.detached && self.valence >= 0.28 && self.arousal < 0.6 {
+        if self.playful_margin() > 0. {
             return ("Playful", 0x85e5b0);
         }
         match (self.valence, self.arousal) {
@@ -124,10 +135,12 @@ impl Activity {
 }
 
 fn combine(valence: f32, arousal: f32, activity: f32, detached: bool) -> Emotion {
-    // Limit how far the activity correction can move neural valence.
+    // Percussion is evidence of energy, but not necessarily of negative
+    // valence. Only disambiguate near-neutral model outputs.
     Emotion {
-        valence: (valence - ((activity - 0.5) * 0.35).clamp(-0.12, 0.12)).clamp(0., 1.),
-        arousal: 0.35 * arousal + 0.65 * activity,
+        valence: (valence - (activity - 0.5) * 0.12 * (1. - (valence - 0.5).abs() / 0.12).max(0.))
+            .clamp(0., 1.),
+        arousal: 0.60 * arousal + 0.40 * activity,
         detached,
     }
 }
@@ -413,7 +426,7 @@ impl Live {
     }
 }
 
-const VERSION: &[u8; 8] = b"MERTVA04";
+const VERSION: &[u8; 8] = b"MERTVA05";
 type Timeline = Vec<Option<Emotion>>;
 
 fn read_timeline(path: &Path, count: usize) -> Option<Timeline> {
@@ -567,7 +580,7 @@ fn contextual(values: &[Option<Emotion>], i: usize) -> Option<Emotion> {
     let detached = notes.iter().flatten().filter(|v| v.detached).count();
     // A repeated motif can contain rests. A single detached window
     // surrounded by sustained music is not evidence of a motif.
-    result.detached = detached >= notes.len().min(3);
+    result.detached = detached >= 3;
 
     let end = right.min(i + 2);
     let begin = left.max(end.saturating_sub(4));
@@ -659,12 +672,30 @@ mod tests {
         });
         let values = [note, note, note, rest, rest, spike, rest, note, note, note];
         for i in 0..values.len() {
-            assert_eq!(contextual(&values, i).unwrap().label().0, "Playful");
-            assert_eq!(contextual(&values[..=i], i).unwrap().label().0, "Playful");
+            let local = contextual(&values, i).unwrap();
+            let live = contextual(&values[..=i], i).unwrap();
+            assert!(local.detached);
+            assert_eq!(live.detached, i >= 2);
+            assert_eq!(local.label().0, "Melancholy");
+            assert_eq!(live.label().0, "Melancholy");
         }
         assert_eq!(contextual(&[rest, rest, note, rest, rest], 2), rest);
         assert_eq!(contextual(&[rest, rest, rest, spike, spike], 4), spike);
         assert_eq!(contextual(&[note, note, note, None, rest], 4), rest);
+    }
+
+    #[test]
+    fn articulation_needs_positive_valence_and_repeated_evidence() {
+        let note = Some(Emotion {
+            valence: 0.68,
+            arousal: 0.45,
+            detached: true,
+        });
+        assert_eq!(contextual(&[note, note], 1).unwrap().label().0, "Calm");
+        assert_eq!(contextual(&[note; 3], 2).unwrap().label().0, "Playful");
+        assert_eq!(combine(0.68, 0.8, 1., true).label().0, "Upbeat");
+        assert_eq!(combine(0.25, 0.25, 0., true).label().0, "Melancholy");
+        assert_eq!(combine(0.68, 0.8, 1., true).valence, 0.68);
     }
 
     #[test]

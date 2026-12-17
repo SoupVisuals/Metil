@@ -1,12 +1,47 @@
-"""Compare pulse timestamps one-to-one within 70 ms of Essentia ticks."""
+"""Compare ordered pulse timestamps one-to-one with Essentia ticks."""
 import concurrent.futures
+import csv
 import json
+from math import ceil
 from pathlib import Path
+import statistics
 import subprocess
 import tempfile
+
 from calibrate import OUT, RATE
-import csv
-import statistics
+
+
+def metrics(ref, times, tolerance_ms):
+    errors = []
+    i = streak = 0
+    capture = None
+    for j, t in enumerate(times):
+        # Allow for floating-point subtraction at the inclusive boundary.
+        limit = tolerance_ms / 1000 + 1e-10
+        while i < len(ref) and ref[i] < t - limit:
+            i += 1
+            streak = 0
+        if i == len(ref) or ref[i] > t + limit:
+            streak = 0
+            continue
+        errors.append((t - ref[i]) * 1000)
+        i += 1
+        streak += 1
+        if streak == 4 and capture is None:
+            capture = round(times[j - 3], 4)
+
+    n = len(errors)
+    absolute = sorted(map(abs, errors))
+    return {
+        "matches": n,
+        "f1": round(2 * n / max(1, len(ref) + len(times)), 3),
+        "median_ms": round(statistics.median(errors), 1) if n else "",
+        "median_abs_ms": round(statistics.median(absolute), 1) if n else "",
+        "missed": len(ref) - n,
+        "extra": len(times) - n,
+        "p95_abs_ms": round(absolute[ceil(.95 * n) - 1], 1) if n else "",
+        "capture_s": capture,
+    }
 
 
 def compare(data):
@@ -18,26 +53,22 @@ def compare(data):
         lines = subprocess.check_output(["target/release/examples/calibration", pcm], text=True)
     for mode in ("live", "local", "raw"):
         times = [int(line.split()[1])/RATE for line in lines.splitlines() if line.startswith(mode)]
-        errors = []
-        i = 0
-        for t in times:
-            while i < len(ref) and ref[i] < t - .070:
-                i += 1
-            if i < len(ref) and ref[i] <= t + .070:
-                errors.append((t-ref[i])*1000)
-                i += 1
-        yield [Path(data["path"]).name, mode, round(data["bpm"], 1), round(data["confidence"], 2),
-               len(ref), len(times), len(errors), round(2*len(errors)/max(1,len(ref)+len(times)),3),
-               round(statistics.median(errors),1) if errors else "", json.dumps(times), data["sha256"],
-               round(statistics.median(map(abs,errors)),1) if errors else ""]
+        yield dict(file=Path(data["path"]).name, mode=mode, bpm=round(data["bpm"], 1),
+                   confidence=round(data["confidence"], 2), reference=len(ref), pulses=len(times),
+                   times_s=json.dumps(times), sha256=data["sha256"], **metrics(ref, times, 70),
+                   **{k + "_30": v for k, v in metrics(ref, times, 30).items()})
 
 
 if __name__ == "__main__":
     index = json.loads((OUT / "index.json").read_text(encoding="utf8"))
     data = [d for d in index if "beats_s" in d]
+    fields = "file mode bpm confidence reference pulses matches f1 median_ms times_s sha256 median_abs_ms".split()
+    keys = metrics([], [], 70)
+    fields.extend(k for k in keys if k not in fields)
+    fields.extend(k + "_30" for k in keys)
     with concurrent.futures.ThreadPoolExecutor(4) as pool, (OUT/"scores.tmp").open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow("file mode bpm confidence reference pulses matches f1 median_ms times_s sha256 median_abs_ms".split())
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
         for rows in pool.map(lambda d: list(compare(d)), data):
             writer.writerows(rows)
             f.flush()

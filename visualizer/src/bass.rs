@@ -104,43 +104,108 @@ mod tests {
     }
 }
 
-// Independent envelopes keep a bright subdivision from resetting a kick.
-// These are band-based proxies, not source separation.
+// Use the leading edge, never a decaying envelope, to trigger a flash.
+#[derive(Default, Clone, Copy)]
+pub struct Edge {
+    pub rise: f32,
+    pub threshold: f32,
+    pub score: f32,
+}
+
 #[derive(Default)]
 struct Transient {
+    edge: Edge,
     last: f32,
     floor: f32,
-    peak: f32,
 }
 
 impl Transient {
-    fn sample(&mut self, value: f32, dt: f32, release: f32) -> f32 {
+    fn sample(&mut self, value: f32, dt: f32, scale: f32) -> f32 {
         let rise = (value - self.last).max(0.);
+        let threshold = (self.last * 0.35).max(2.5 * self.floor);
         self.last = value;
         self.floor += (rise - self.floor) * (1. - (-dt / 0.35).exp());
-        let strength = ((rise - 2. * self.floor) / (0.015 + 4. * self.floor)).clamp(0., 1.);
-        self.peak = strength.max(self.peak * (-dt / release).exp());
-        self.peak
+        let score = ((rise - threshold) / (scale + 3. * self.floor)).clamp(0., 1.);
+        self.edge = Edge {
+            rise,
+            threshold,
+            score,
+        };
+        score
     }
 }
 
 #[derive(Default)]
 pub struct Percussion {
+    pub scores: [f32; 4],
+    previous: [f32; 32],
+    pub burst: Edge,
     low: Transient,
     body: Transient,
     noise: Transient,
     treble: Transient,
+    broadband: Transient,
 }
 
 impl Percussion {
-    pub fn accent(&mut self, spectrum: &[f32; 32], dt: f32) -> f32 {
+    pub fn edges(&self) -> [Edge; 6] {
+        [
+            self.low.edge,
+            self.body.edge,
+            self.noise.edge,
+            self.treble.edge,
+            self.broadband.edge,
+            self.burst,
+        ]
+    }
+
+    // A clipped attack can lift many partials without increasing the loudest
+    // bin. Cap each contribution so a pitched note cannot stand in for a drum.
+    fn burst(&mut self, spectrum: &[f32; 32], burst_gate: Option<f32>) -> f32 {
+        let change = |i: usize| ((spectrum[i] + 0.003) / (self.previous[i] + 0.003)).ln();
+        let band = |range: std::ops::Range<usize>, floor: f32| {
+            let n = range.len() as f32;
+            let mut count = 0;
+            let mut total = 0.;
+            for i in range {
+                let v = change(i);
+                count += usize::from(v > 0.06);
+                total += v.clamp(floor, 0.65);
+            }
+            if count >= 3 { total / n } else { 0. }
+        };
+        // Allow a changing bass note, but discount falling high partials
+        // so that a spectral reshuffle alone is not a new attack.
+        let body = band(5..16, 0.);
+        let high = band(16..30, -0.3);
+        let change = high.min(1.6 * body).max(0.);
+        // With no compression the peak detectors keep their original dynamics.
+        let gate = burst_gate.unwrap_or(f32::INFINITY);
+        let score = ((change - gate) * 5.).clamp(0., 0.9).sqrt();
+        self.burst = Edge {
+            rise: change,
+            threshold: gate,
+            score,
+        };
+        self.previous = *spectrum;
+        score
+    }
+
+    pub fn accent(&mut self, spectrum: &[f32; 32], dt: f32, burst_gate: Option<f32>) -> f32 {
         let peak = |bins: &[f32]| bins.iter().copied().fold(0., f32::max);
-        let kick = self.low.sample(peak(&spectrum[1..4]), dt, 0.09);
-        let body = self.body.sample(peak(&spectrum[5..12]), dt, 0.06);
-        let noise = self.noise.sample(peak(&spectrum[17..25]), dt, 0.05);
-        let hat = self.treble.sample(peak(&spectrum[26..]), dt, 0.035);
+        let kick = self.low.sample(peak(&spectrum[1..4]), dt, 0.065);
+        let body = self.body.sample(peak(&spectrum[5..12]), dt, 0.035);
+        let noise = self.noise.sample(peak(&spectrum[17..25]), dt, 0.018);
+        let hat = self.treble.sample(peak(&spectrum[26..]), dt, 0.02);
+        // Very short clicks spread their energy across many quiet bins.
+        // A sustained tone can cancel the transient in a few FFT bins.
+        let mut bands = *spectrum;
+        let wide = *bands[1..].select_nth_unstable_by(4, f32::total_cmp).1;
+        let click = self.broadband.sample(wide, dt, 0.0012);
+        let burst = self.burst(spectrum, burst_gate);
         let snare = (body * noise).sqrt();
-        (0.65 * kick + 0.45 * snare + 0.08 * hat).min(1.)
+        self.scores = [kick, 0.85 * snare, 0.25 * hat, (0.65 * click).max(burst)];
+        self.scores.into_iter().fold(0., f32::max)
     }
 }
 
@@ -149,11 +214,45 @@ fn isolated_hat_does_not_mask_the_next_kick() {
     let mut p = Percussion::default();
     let mut bins = [0.; 32];
     bins[28] = 0.4;
-    assert!(p.accent(&bins, 0.016) < 0.1);
+    assert!(p.accent(&bins, 0.016, None) <= 0.25);
     bins[2] = 0.2;
-    assert!(p.accent(&bins, 0.016) > 0.6);
-    for _ in 0..60 {
-        p.accent(&bins, 0.016);
+    assert!(p.accent(&bins, 0.016, None) > 0.6);
+    assert_eq!(p.accent(&bins, 0.016, None), 0.);
+}
+
+#[test]
+fn snare_needs_both_body_and_noise() {
+    let mut bins = [0.; 32];
+    bins[8] = 0.25;
+    assert_eq!(Percussion::default().accent(&bins, 0.016, None), 0.);
+    bins[20] = 0.12;
+    let snare = Percussion::default().accent(&bins, 0.016, None);
+    assert!((0.7..=0.9).contains(&snare));
+    bins[8] = 0.;
+    assert_eq!(Percussion::default().accent(&bins, 0.016, None), 0.);
+}
+
+#[test]
+fn masked_attack_requires_growth_across_both_ranges() {
+    let mut p = Percussion::default();
+    let mut bins = [0.02; 32];
+    // Stable loud partials keep the peak and the fifth quietest bin fixed.
+    for i in [2, 8, 18, 27] {
+        bins[i] = 0.2;
     }
-    assert!(p.accent(&bins, 0.016) < 0.01);
+    p.accent(&bins, 0.014, Some(0.32));
+    assert_eq!(p.accent(&bins, 0.014, Some(0.075)), 0.);
+    bins[16..24].fill(0.033);
+    bins[18] = 0.2;
+    assert_eq!(p.accent(&bins, 0.014, Some(0.075)), 0.);
+    bins[16..24].fill(0.02);
+    bins[18] = 0.2;
+    p.accent(&bins, 0.014, Some(0.32));
+    for i in [6, 7, 9, 10, 11, 16, 17, 19, 20, 21, 22, 23] {
+        bins[i] = 0.033;
+    }
+    assert!(p.accent(&bins, 0.014, Some(0.075)) > 0.6);
+    assert_eq!(p.scores[3], p.burst.score);
+    assert_eq!(p.accent(&bins, 0.014, Some(0.075)), 0.);
+    assert_eq!(p.accent(&bins, 0.014, Some(0.32)), 0.);
 }

@@ -2,8 +2,11 @@
 #![doc = include_str!("../README.md")]
 #[cfg(feature = "cache")]
 pub mod cache;
+mod ffi;
 mod fft;
 mod music;
+#[cfg(feature = "tuning")]
+pub use music::Tuning;
 mod onset;
 
 use fft::{Bands, Window};
@@ -135,6 +138,12 @@ pub struct Analyzer {
 }
 
 impl Analyzer {
+    /// Offline calibration only. Configure before processing the first block.
+    #[cfg(feature = "tuning")]
+    pub fn set_tuning(&mut self, tuning: Tuning) {
+        self.tracker.tuning = tuning;
+    }
+
     pub fn new(
         sample_rate: u32,
         channels: usize,
@@ -234,6 +243,7 @@ impl Analyzer {
                     long,
                     triggered,
                     self.detector.high_flux,
+                    self.tracker.parameters(),
                     self.spectrum_dt * 0.25,
                 );
                 let level =

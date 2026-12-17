@@ -178,6 +178,7 @@ pub struct Player {
     _stream: cpal::Stream,
     clock: Arc<Clock>,
     track: Track,
+    pub bars: crate::meter::Timeline,
     pub position: u64,
     epoch: Instant,
     preview: Vec<f32>,
@@ -208,6 +209,7 @@ impl Player {
             hit,
             buildup,
         } = prepare(path, rate, channels, true)?;
+        let bars = crate::meter::Timeline::analyze(&track, rate);
         let pcm = Arc::new(pcm);
         let model = crate::mood::Local::open(pcm.clone(), rate, channels, mood_file);
         let clock = Arc::new(Clock::default());
@@ -262,6 +264,7 @@ impl Player {
             _stream: stream,
             clock,
             track,
+            bars,
             position: 0,
             preview: buildup,
             buildup: 0.,
@@ -274,11 +277,6 @@ impl Player {
                 .to_string_lossy()
                 .into_owned(),
         })
-    }
-    pub fn upcoming(&self, lead: u32, count: u64) -> bool {
-        let frame =
-            (self.position + lead as u64 * self.rate as u64 / 1000).min(self.track.frames() - 1);
-        self.track.at(frame).is_some_and(|s| s.beat_count > count)
     }
     pub fn replay(&mut self) {
         self.hit = true;

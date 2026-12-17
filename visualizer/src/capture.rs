@@ -19,6 +19,38 @@ struct Packet {
     gap: bool,
 }
 
+// Only the indicator has hysteresis. A cache miss still uses live PCM
+// immediately, including notifications and seeks. Measure in audio frames,
+// so dropping UI frames cannot change the decision.
+struct CacheStatus {
+    weight: f32,
+    coverage: f32,
+    shown: bool,
+    generation: Option<u64>,
+}
+
+impl CacheStatus {
+    fn new(rate: u32) -> Self {
+        Self {
+            weight: 1. - (-(HOP as f32) / (0.16 * rate as f32)).exp(),
+            coverage: 0.,
+            shown: false,
+            generation: None,
+        }
+    }
+
+    fn update(&mut self, snapshot: &Snapshot, hit: bool) -> bool {
+        if snapshot.end_frame.is_some() && self.generation != Some(snapshot.generation) {
+            self.generation = Some(snapshot.generation);
+            self.coverage = 0.;
+            self.shown = false;
+        }
+        self.coverage += self.weight * (f32::from(hit) - self.coverage);
+        self.shown = self.coverage >= if self.shown { 0.30 } else { 0.80 };
+        self.shown
+    }
+}
+
 pub struct Capture {
     stream: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
@@ -99,12 +131,14 @@ impl Capture {
             .name("metil-loopback".into())
             .spawn(move || {
                 let mut mood = Live::open(rate);
+                let mut status = CacheStatus::new(rate);
                 let mut generation = None;
                 let mut active = None::<Instant>;
                 loop {
                     if let Ok(packet) = receiver.pop() {
                         if packet.gap {
                             cache.gap();
+                            status = CacheStatus::new(rate);
                         }
                         let start = Instant::now();
                         let (snapshot, hit) = cache.process(&packet.pcm[..HOP * channels]);
@@ -118,7 +152,8 @@ impl Capture {
                             }
                             model.feed(&packet.pcm[..HOP * channels], channels)
                         });
-                        publisher.write((snapshot, hit, cache.buildup, emotion));
+                        let cached = status.update(&snapshot, hit);
+                        publisher.write((snapshot, cached, cache.buildup, emotion));
                         active = Some(Instant::now());
                     } else if receiver.is_abandoned() {
                         cache.gap();
@@ -127,6 +162,7 @@ impl Capture {
                         if active.is_some_and(|t| t.elapsed() > timeout) {
                             publisher.write((Snapshot::default(), false, 0., None));
                             cache.gap();
+                            status = CacheStatus::new(rate);
                             active = None;
                         }
                         thread::sleep(Duration::from_millis(1));
@@ -159,6 +195,44 @@ impl Drop for Capture {
         drop(self.stream.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_requires_sustained_matches_and_resets_on_discontinuity() {
+        for rate in [44100, 48000] {
+            let mut status = CacheStatus::new(rate);
+            let mut sample = Snapshot {
+                end_frame: Some(HOP as u64),
+                ..Default::default()
+            };
+            let second = rate as usize / HOP;
+            for i in 0..second {
+                assert!(!status.update(&sample, i % 2 == 0));
+            }
+            for _ in 0..second {
+                status.update(&sample, true);
+            }
+            for i in 0..second {
+                assert!(status.update(&sample, i % 20 >= 4));
+            }
+            for _ in 0..second / 10 {
+                assert!(status.update(&sample, false));
+            }
+            for _ in 0..second / 6 {
+                status.update(&sample, false);
+            }
+            assert!(!status.shown);
+            for _ in 0..second {
+                status.update(&sample, true);
+            }
+            sample.generation += 1;
+            assert!(!status.update(&sample, true));
         }
     }
 }

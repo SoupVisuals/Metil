@@ -25,6 +25,23 @@ pub fn channels(color: u32) -> [f32; 4] {
 }
 
 impl Profile {
+    // The palette is deliberately slow. Never use its hold timer for the
+    // marker or the live caption: both must describe the plotted values.
+    pub fn leader(&self) -> usize {
+        (0..self.weights.len()).fold(self.active, |best, i| {
+            if self.weights[i] > self.weights[best] {
+                i
+            } else {
+                best
+            }
+        })
+    }
+
+    pub fn live_label(&self) -> (&'static str, u32) {
+        let axis = &AXES[self.leader()];
+        (axis.0, axis.2[1])
+    }
+
     pub fn new(e: Emotion) -> Self {
         let label = e.label();
         let active = AXES.iter().position(|axis| axis.0 == label.0).unwrap();
@@ -41,7 +58,7 @@ impl Profile {
             strongest * (-4. * (radius - 0.17)).exp()
         };
         let playful = if e.detached {
-            let margin = (e.valence - 0.28).min(0.6 - e.arousal);
+            let margin = e.playful_margin();
             strongest.max(neutral) * (1. + margin * 2.).clamp(0.1, 1.6)
         } else {
             0.24 * quadrant(x, y)
@@ -67,8 +84,8 @@ impl Profile {
     }
 }
 
-// The dots follow the evidence continuously. Commit the label, highlight
-// and palette together only after one candidate has held its lead.
+// The scene palette follows only sustained changes. The live caption
+// and marker follow the same smoothed weights as the radar.
 #[derive(Default)]
 pub struct Tracker {
     current: Option<Profile>,
@@ -296,6 +313,28 @@ mod tests {
             }
             assert_eq!(t.current.unwrap().label.0, label);
         }
+    }
+
+    #[test]
+    fn caption_and_marker_follow_the_plot_during_a_palette_hold() {
+        let mut t = Tracker::default();
+        t.update(sample(0.2, 0.2), true, 0.02);
+        for _ in 0..90 {
+            t.update(sample(0.85, 0.8), true, 0.02);
+        }
+        for _ in 0..100 {
+            t.update(sample(0.2, 0.2), true, 0.02);
+        }
+        let shown = t.current.unwrap();
+        assert_eq!(shown.label.0, "Upbeat");
+        assert_eq!(shown.live_label().0, "Melancholy");
+        assert_eq!(shown.leader(), 4);
+        assert!(
+            shown
+                .weights
+                .iter()
+                .all(|&v| v <= shown.weights[shown.leader()])
+        );
     }
 
     #[test]

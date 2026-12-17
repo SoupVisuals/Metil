@@ -1,5 +1,6 @@
 use crate::{Mood, Rhythm};
 mod correlation;
+mod grids;
 pub(crate) use correlation::Correlation;
 
 /// Independent percussion input. A vocal onset must not consume the cooldown
@@ -115,6 +116,7 @@ impl Percussion {
         long: Option<&[f32]>,
         onset: bool,
         high: f32,
+        params: Tuning,
         dt: f32,
     ) -> bool {
         // A plucked note often produces a group of flux peaks as its harmonics
@@ -136,7 +138,8 @@ impl Percussion {
         self.attack = attack;
         self.history = [self.history[1], high];
         self.high_hold = self.high_hold.saturating_sub(1);
-        let treble = self.high_hold == 0 && attack > (1.48 * self.high_mean + 0.008).max(0.088);
+        let treble =
+            self.high_hold == 0 && attack > (1.48 * self.high_mean + 0.008).max(params.treble);
         if treble {
             self.high_hold = (0.037 / dt).ceil() as u32;
         }
@@ -147,10 +150,10 @@ impl Percussion {
         let mut kick = false;
         if let Some(bins) = long {
             let peak = |xs: &[f32]| xs.iter().copied().fold(0_f32, f32::max);
-            let low = peak(&bins[2..=3]).max(0.55 * bins[4]);
+            let low = peak(&bins[2..=3]).max(params.low_weight * bins[4]);
             let mid = peak(&bins[5..=16]);
             let rise = (low - self.last_low).max(0.);
-            kick = rise > (self.floor * 3.5).max(0.003)
+            kick = rise > (self.floor * params.kick_ratio).max(0.003)
                 && low > mid * 0.38
                 && low > self.last_low * 1.3;
             self.floor += (rise - self.floor) * (dt * 4. / 0.18);
@@ -182,8 +185,37 @@ impl Percussion {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    pub treble: f32,
+    pub kick_ratio: f32,
+    pub low_weight: f32,
+    pub phase_gain: f32,
+    pub tempo_gain: f32,
+    pub coast: f32,
+    pub tolerance: f32,
+    pub switch: f32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            treble: 0.088,
+            kick_ratio: 3.5,
+            low_weight: 0.55,
+            phase_gain: 0.23,
+            tempo_gain: 0.015,
+            coast: 2.5,
+            tolerance: 0.018,
+            switch: 0.88,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Tracker {
+    #[cfg(feature = "tuning")]
+    pub(crate) tuning: Tuning,
     rate: f32,
     proposal: Option<f32>,
     // Ages in FFT hops keep the clock precise even for long streams.
@@ -196,6 +228,7 @@ pub(crate) struct Tracker {
     since_match: f32,
     previous_period: f32,
     confirmed: u32,
+    grids: [grids::Grid; 6],
     challenger: f32,
     challenge_age: f32,
     tracked: u8,
@@ -210,6 +243,17 @@ enum Roll {
 }
 
 impl Tracker {
+    pub(crate) fn parameters(&self) -> Tuning {
+        #[cfg(feature = "tuning")]
+        {
+            self.tuning
+        }
+        #[cfg(not(feature = "tuning"))]
+        {
+            Tuning::default()
+        }
+    }
+
     pub fn new(rate: u32) -> Self {
         Self {
             rate: rate as f32 / 128.,
@@ -220,6 +264,8 @@ impl Tracker {
     pub fn reset(&mut self) {
         *self = Self {
             offline: self.offline,
+            #[cfg(feature = "tuning")]
+            tuning: self.tuning,
             rate: self.rate,
             ..Self::default()
         };
@@ -465,13 +511,14 @@ impl Tracker {
         } else if self.confidence > 0.85 && percussion.onset_recent() {
             4.5
         } else {
-            2.5
+            self.parameters().coast
         };
         if self.period > 0. && self.since_match > self.period * limit {
             if self.confidence > 0.85 {
                 self.previous_period = self.period;
             }
             self.period = 0.;
+            self.grids = Default::default();
             self.tracked = 0;
             self.confirmed = 0;
             self.challenger = 0.;
@@ -501,8 +548,12 @@ impl Tracker {
             let mut candidate = None;
             if self.period == 0. {
                 candidate = self
-                    .candidate()
+                    .slower_after_timeout(filtered)
+                    .or_else(|| self.candidate())
                     .or_else(|| self.correlated_period().map(|p| (p, 0.7)));
+            } else if !filtered && let Some(grid) = self.transition() {
+                candidate = Some(grid);
+                self.alignment = Accents::default();
             } else if self.tracked >= 12
                 && self.support() <= 6
                 && self.since_match > self.period * 1.5
@@ -531,6 +582,7 @@ impl Tracker {
                 self.challenger = 0.;
                 self.confirmed = 0;
                 self.tracked = 0;
+                self.grids = Default::default();
                 self.period = period;
                 self.confidence = quality.max(0.6);
                 self.since_match = 0.;
@@ -555,8 +607,13 @@ impl Tracker {
                     0.026
                 };
                 if error.abs() < self.rate * tolerance {
-                    self.period += error * if pluck { 0.045 } else { 0.015 };
-                    self.elapsed -= error * 0.23;
+                    self.period += error
+                        * if pluck {
+                            0.045
+                        } else {
+                            self.parameters().tempo_gain
+                        };
+                    self.elapsed -= error * self.parameters().phase_gain;
                     self.since_match = 0.;
                     self.confidence += (1. - self.confidence) * 0.2;
                     // A single syncopation must not double the tempo.
@@ -835,7 +892,7 @@ impl Accents {
                     // accents. Never halve a grid on the strength of a fill.
                     if !self.shifted && r.bpm >= 124. {
                         let mut votes = [0; 2];
-                        for pair in self.pairs.chunks_exact(2) {
+                        for pair in self.pairs.as_chunks::<2>().0 {
                             for i in 0..2 {
                                 if pair[i].0 > 0.04 + 4. * pair[1 - i].0 {
                                     votes[i] += 1;

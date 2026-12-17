@@ -1,19 +1,82 @@
-use gpui::{prelude::*, *};
 use metil::Snapshot;
 use std::{collections::VecDeque, path::Path};
+
+#[cfg(test)]
+mod benchmark;
+
+// A cache miss can clear rhythm while the counter still contains a fresh pulse.
+pub fn fresh_beat(s: &Snapshot, rate: u32, previous: (u64, u64)) -> bool {
+    (s.generation, s.beat_count) != previous
+        && s.last_beat_frame
+            .zip(s.end_frame)
+            .is_some_and(|(beat, end)| end.saturating_sub(beat) <= rate as u64 / 8)
+}
+
+pub const THRESHOLD: f32 = 0.14;
+pub const SPAN: f64 = 3.;
+
+#[derive(Default, Clone, Copy)]
+pub struct Frame {
+    pub time: f64,
+    pub sample: Snapshot,
+    pub meter: Option<&'static str>,
+    pub decay: f32,
+    pub wave: f32,
+    pub edges: [crate::bass::Edge; 6],
+    pub scores: [f32; 4],
+    pub accent: f32,
+    pub gap_ms: u32,
+    pub remaining_ms: f32,
+    pub fired: bool,
+    pub impact: f32,
+    pub beat: Option<f64>,
+}
+
+#[derive(Default, Clone)]
+pub struct Trace {
+    pub frames: VecDeque<Frame>,
+    pub now: f64,
+}
+
+impl Trace {
+    // Thin marks extend rightward from the sample. Prefer a hit under the pointer.
+    pub fn pick(&self, fraction: f32, width: f32) -> Option<usize> {
+        let t = self.now - SPAN * (1. - fraction as f64);
+        let count = self.frames.partition_point(|f| f.time <= t);
+        if let Some(i) = count.checked_sub(1) {
+            let f = self.frames[i];
+            if f.accent >= THRESHOLD && (t - f.time) * width as f64 <= 2. * SPAN {
+                return Some(i);
+            }
+        }
+        self.nearest(fraction)
+    }
+
+    pub fn nearest(&self, fraction: f32) -> Option<usize> {
+        let t = self.now - SPAN * (1. - fraction.clamp(0., 1.) as f64);
+        let i = self.frames.partition_point(|f| f.time < t);
+        match (i.checked_sub(1), self.frames.get(i)) {
+            (Some(prev), Some(next)) if next.time - t < t - self.frames[prev].time => Some(i),
+            (Some(prev), _) => Some(prev),
+            (None, Some(_)) => Some(i),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct SyncView {
     pub visible: bool,
-    pub lead: u32,
+    pub impact: f32,
+    percussion: crate::bass::Percussion,
     pub reference: Vec<f64>,
-    frames: VecDeque<(f64, f32)>,
-    beats: VecDeque<f64>,
-    flashes: VecDeque<f64>,
+    pub trace: Trace,
+    pub held: Option<(Trace, usize)>,
     previous: Option<u64>,
-    predicted: Option<u64>,
     last_flash: Option<u64>,
-    now: f64,
+    last_supported: bool,
+    rms_mean: f32,
+    rms_power: f32,
 }
 
 pub fn reference(path: &Path) -> Option<Vec<f64>> {
@@ -29,187 +92,139 @@ impl SyncView {
     pub fn new(reference: Vec<f64>) -> Self {
         Self {
             reference,
-            lead: 10,
             ..Default::default()
         }
     }
     pub fn reset(&mut self) {
-        self.frames.clear();
-        self.beats.clear();
-        self.flashes.clear();
+        self.percussion = Default::default();
+        self.impact = 0.;
+        self.trace.frames.clear();
+        self.trace.now = 0.;
+        self.held = None;
         self.previous = None;
-        self.predicted = None;
         self.last_flash = None;
+        self.last_supported = false;
+        self.rms_mean = 0.;
+        self.rms_power = 0.;
     }
 
-    pub fn update(
-        &mut self,
-        s: &Snapshot,
-        rate: u32,
-        pos: u64,
-        local: Option<bool>,
-        actual: bool,
-    ) -> bool {
+    pub fn update(&mut self, s: &Snapshot, rate: u32, pos: u64, actual: bool) -> bool {
         let hz = rate as f64;
-        self.now = pos as f64 / hz;
-        let mut fire = actual && self.predicted != Some(s.beat_count);
-        if actual {
-            self.beats.push_back(s.last_beat_frame.unwrap() as f64 / hz);
-        }
-        if self.predicted.is_some_and(|n| n <= s.beat_count) {
-            self.predicted = None;
-        }
-        let forecast = local.unwrap_or_else(|| {
-            s.rhythm.is_some_and(|r| {
-                r.confidence >= 0.85
-                    && r.bpm > 0.
-                    && (1. - r.phase) * 60000. / r.bpm <= self.lead as f32
-            })
+
+        self.trace.now = pos as f64 / hz;
+        let dt = self.previous.map_or(1. / 60., |prev| {
+            pos.saturating_sub(prev) as f32 / rate as f32
         });
-        if self.lead > 0
-            && forecast
-            && !actual
-            && self.predicted.is_none()
-            && self.previous.is_some_and(|prev| pos > prev)
-            && self
-                .last_flash
-                .is_none_or(|t| pos.saturating_sub(t) > rate as u64 / 5)
-        {
-            self.predicted = Some(s.beat_count + 1);
-            fire = true;
-        }
-        if !forecast
-            && !actual
-            && self
-                .last_flash
-                .is_some_and(|t| pos.saturating_sub(t) > rate as u64 / 8)
-        {
-            self.predicted = None;
+        // Compression flattens the envelope. Measure relative variation,
+        // independent of the playback gain, before admitting masked attacks.
+        let k = 1. - (-dt / 0.55).exp();
+        self.rms_mean += k * (s.rms - self.rms_mean);
+        self.rms_power += k * (s.rms * s.rms - self.rms_power);
+        let spread = (self.rms_power - self.rms_mean * self.rms_mean)
+            .max(0.)
+            .sqrt();
+        let dense = self.rms_mean > 0.005 && spread < self.rms_mean * 0.20;
+        let supported = dense
+            && s.rhythm.is_some_and(|r| {
+                let phase = r.phase * 60. / r.bpm;
+                r.confidence >= 0.7 && (phase <= 0.045 || 60. / r.bpm - phase <= 0.025)
+            });
+        let burst_gate = dense.then_some(if supported { 0.075 } else { 0.32 });
+        let accent = self.percussion.accent(&s.spectrum, dt, burst_gate);
+        // Treat the FFT attack and the following crossover as one hit.
+        let gap_ms = if supported && !self.last_supported && self.percussion.burst.score >= 0.45 {
+            65
+        } else if !self.last_supported && self.impact < 0.3 && accent > 0.5 {
+            45
+        } else {
+            105
+        };
+        let gap_frames = rate as f32 * (gap_ms as f32 / 1000.);
+        let remaining = self
+            .last_flash
+            .map_or(0., |t| (gap_frames - pos.saturating_sub(t) as f32).max(0.));
+        let fire = accent >= THRESHOLD && dt > 0. && remaining == 0.;
+        if fire {
+            let aligned = actual
+                || s.last_beat_frame
+                    .is_some_and(|b| pos.abs_diff(b) < rate as u64 * 7 / 100)
+                || s.rhythm.is_some_and(|r| {
+                    r.confidence >= 0.6 && r.phase.min(1. - r.phase) * 60. <= 0.07 * r.bpm
+                });
+            self.impact = if aligned { accent } else { 0.68 * accent };
         }
         self.previous = Some(pos);
         if fire {
             self.last_flash = Some(pos);
-            self.flashes.push_back(self.now);
+            self.last_supported = supported;
         }
-        if self.visible {
-            self.frames.push_back((self.now, s.rms));
+        if dt == 0. {
+            return false;
         }
-        while self.frames.front().is_some_and(|x| x.0 < self.now - 3.) || self.frames.len() > 1200 {
-            self.frames.pop_front();
-        }
-        for q in [&mut self.beats, &mut self.flashes] {
-            while q.front().is_some_and(|x| *x < self.now - 3.) {
-                q.pop_front();
-            }
+        let trace = &mut self.trace;
+        trace.frames.push_back(Frame {
+            time: trace.now,
+            sample: *s,
+            scores: self.percussion.scores,
+            edges: self.percussion.edges(),
+            accent,
+            gap_ms,
+            remaining_ms: remaining * 1000. / rate as f32,
+            fired: fire,
+            impact: if fire { self.impact } else { 0. },
+            beat: s.last_beat_frame.filter(|_| actual).map(|b| b as f64 / hz),
+            ..Frame::default()
+        });
+
+        while trace
+            .frames
+            .front()
+            .is_some_and(|f| f.time < trace.now - SPAN)
+            || trace.frames.len() > 1200
+        {
+            trace.frames.pop_front();
         }
         fire
     }
-
-    pub fn view(&self) -> impl IntoElement {
-        let now = self.now;
-        let start = self.reference.partition_point(|&t| t < now - 3.);
-        let end = self.reference.partition_point(|&t| t <= now);
-        let ticks = self.reference[start..end].to_vec();
-        let frames = self.frames.clone();
-        let beats = self.beats.clone();
-        let flashes = self.flashes.clone();
-        let delay = beats
-            .back()
-            .zip(flashes.back())
-            .map(|(b, f)| (f - b) * 1000.)
-            .filter(|d| d.abs() < 150.)
-            .map_or("--".into(), |d| format!("{d:+.0} ms"));
-        let label = if self.reference.is_empty() {
-            "Ref --"
-        } else {
-            "Essentia"
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .flex_1()
-            .child(
-                div().flex().flex_col().children(
-                    ["RMS", label, "Metil", "Flash"]
-                        .into_iter()
-                        .map(|s| div().h(px(21.)).child(s)),
-                ),
-            )
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        let mut bar = |t: f64, row: f32, height: f32, tint: u32| {
-                            let x = bounds.left()
-                                + (bounds.size.width - px(2.)) * ((t - now + 3.) / 3.) as f32;
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(x, bounds.top() + px(row * 21. + 18. - height)),
-                                    size(px(2.), px(height)),
-                                ),
-                                rgb(tint),
-                            ));
-                        };
-                        for &(t, v) in &frames {
-                            bar(t, 0., (v * 32.).min(18.), 0x7691ad);
-                        }
-                        for &t in &ticks {
-                            bar(t, 1., 15., 0xfdbc76);
-                        }
-                        for &t in &beats {
-                            bar(t, 2., 15., 0x50efd2);
-                        }
-                        for &t in &flashes {
-                            bar(t, 3., 15., 0xc69aff);
-                        }
-                    },
-                )
-                .flex_1()
-                .h(px(84.)),
-            )
-            .child(div().flex().flex_col().child("Flash - beat").child(delay))
-    }
 }
+
 #[cfg(test)]
 mod tests {
-    use super::{Snapshot, SyncView};
-    use metil::Rhythm;
-    #[test]
-    fn forecast_and_confirmation_flash_once() {
-        for local in [true, false] {
-            let mut v = SyncView::new(vec![]);
-            let mut s = Snapshot::default();
-            assert!(!v.update(&s, 48000, 0, Some(false), false));
-            s.rhythm = Some(Rhythm {
-                confidence: 0.96,
-                bpm: 120.,
-                phase: 0.99,
-            });
-            assert!(v.update(&s, 48000, 23760, local.then_some(true), false));
-            assert!(!v.update(&s, 48000, 23800, local.then_some(true), false));
-            s.beat_count = 1;
-            s.last_beat_frame = Some(24000);
-            assert!(!v.update(&s, 48000, 24100, Some(false), true));
-            assert_eq!(v.flashes.len(), 1);
-            v.reset();
-            assert!(v.update(&s, 48000, 24100, Some(false), true));
-        }
-    }
+    use super::*;
 
     #[test]
-    fn uncertain_or_disabled_predictions_wait_for_actual_event() {
-        let mut v = SyncView::new(vec![]);
-        let mut s = Snapshot::default();
-        s.rhythm = Some(Rhythm {
-            confidence: 0.4,
-            bpm: 120.,
-            phase: 0.99,
-        });
-        for pos in [100, 200, 300] {
-            assert!(!v.update(&s, 44100, pos, None, false));
-        }
-        v.lead = 0;
-        assert!(!v.update(&s, 44100, 400, Some(true), false));
+    fn decisions_and_selected_frames_match_live_detector() {
+        let mut sync = SyncView::default();
+        let mut s = Snapshot {
+            end_frame: Some(0),
+            ..Default::default()
+        };
+        s.spectrum[28] = 0.4;
+        assert!(sync.update(&s, 48000, 0, false));
+        let hat = sync.trace.frames[0];
+        assert_eq!(hat.scores, [0., 0., 0.25, 0.]);
+        assert_eq!(hat.impact, 0.68 * hat.accent);
+        s.spectrum[2] = 0.3;
+        assert!(!sync.update(&s, 48000, 960, false));
+        let blocked = sync.trace.frames[1];
+        assert_eq!(blocked.gap_ms, 45);
+        assert!((blocked.remaining_ms - 25.).abs() < 0.01);
+        assert!(blocked.edges[0].rise > blocked.edges[0].threshold);
+        assert!(blocked.accent > THRESHOLD && !blocked.fired);
+        s.spectrum.fill(0.);
+        sync.update(&s, 48000, 1600, false);
+        s.spectrum[2] = 0.4;
+        s.last_beat_frame = Some(2400);
+        assert!(sync.update(&s, 48000, 2400, true));
+        let kick = sync.trace.frames[3];
+        assert_eq!(kick.impact, kick.accent);
+        assert_eq!(kick.beat, Some(0.05));
+        assert_eq!(sync.trace.pick(0.99, 300.), Some(1));
+        sync.held = Some((sync.trace.clone(), 1));
+        sync.update(&s, 48000, 192000, false);
+        assert_eq!(sync.trace.frames.len(), 1);
+        assert_eq!(sync.held.as_ref().unwrap().0.frames.len(), 4);
+        sync.reset();
+        assert!(sync.held.is_none() && sync.trace.frames.is_empty());
     }
 }

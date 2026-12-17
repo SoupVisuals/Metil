@@ -489,7 +489,7 @@ fn stabilize(data: &mut [Feature], rate: usize) {
     let n = (data.len() * 2).next_power_of_two();
     let mut envelope = vec![0f32; n];
     let mut previous = [0.; 2];
-    for (i, pair) in data.chunks_exact(2).enumerate() {
+    for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {
         let rms = (pair[0].rms + pair[1].rms) * 0.5;
         envelope[i] = (rms - previous[i % 2]).max(0.);
         previous[i % 2] = rms;

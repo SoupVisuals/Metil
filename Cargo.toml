@@ -17,8 +17,13 @@ rtrb = "0.3"
 triple_buffer = "8"
 
 [features]
+tuning = []
 cache = ["dep:blake3"]
 
 [[example]]
 name = "calibration"
 required-features = ["cache"]
+
+[[example]]
+name = "trial"
+required-features = ["tuning"]

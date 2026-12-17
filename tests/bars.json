@@ -1,0 +1,8 @@
+{
+  "file": "Around The World (La La La La La) - Maddix.mp3",
+  "sha256": "a5253e67375eb26507f906654c8e3261ec6d03fdcc8e06b952f9ec46d3f5332f",
+  "meter": "4/4",
+  "notes": "Provisional manual inspection of 10 ms RMS and section changes, 0-50 s. Intervening bars interpolated at 155 BPM. No listening verification.",
+  "bars_s": [0.04,1.59,3.14,4.69,6.24,7.78,9.33,10.88,12.43,13.98,15.53,17.07,18.62,20.17,21.72,23.27,24.81,26.36,27.91,29.46,31.01,32.56,34.11,35.65,37.20,38.75,40.30,41.85,43.39,44.94,46.49,48.04,49.59],
+  "phrases_s": [0.04,6.24,18.62,31.01,43.39]
+}

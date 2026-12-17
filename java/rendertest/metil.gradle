@@ -1,0 +1,21 @@
+// Use with -I and -PmetilRoot=<absolute Metil checkout>. No changes to the host sources.
+gradle.projectsEvaluated {
+    def p = gradle.rootProject
+    def root = new File(p.property('metilRoot') as String)
+    def original = p.file('src/main/java/me/padej/rendertest/client/hud/audio/SystemAudioCapture.java')
+    def overlay = new File(root, 'target/render-overlay')
+    if (!original.isFile() || !new File(overlay, original.name).isFile()) {
+        throw new GradleException('Prepare the Metil RenderTest overlay first')
+    }
+    p.sourceSets.main.java {
+        exclude { e -> e.file == original }
+        srcDir overlay
+    }
+    p.tasks.withType(JavaExec).configureEach { task ->
+        if (task.name == 'runClient') {
+            task.jvmArgs '--enable-native-access=ALL-UNNAMED'
+            task.systemProperty 'metil.enabled', p.findProperty('metilEnabled') ?: 'true'
+            task.systemProperty 'metil.library', new File(root, 'target/release/metil.dll').absolutePath
+        }
+    }
+}
