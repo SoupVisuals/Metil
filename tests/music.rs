@@ -1,6 +1,56 @@
 use metil::{Analyzer, Snapshot};
 
 #[test]
+#[ignore = "requires ffmpeg and music/firearms - kraizer.mp3"]
+fn firearms_retains_fast_pulse_across_syncopation() {
+    let decoded = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            "music/firearms - kraizer.mp3",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-f",
+            "f32le",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(decoded.status.success());
+    for gain in [1., 0.12] {
+        let (mut analyzer, _) = Analyzer::new(48000, 2, 256).unwrap();
+        let mut pcm = [0.; 512];
+        let mut checked = 0;
+        let mut count = 0;
+        for (i, bytes) in decoded.stdout.as_chunks::<2048>().0.iter().enumerate() {
+            for (x, b) in pcm.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *x = f32::from_le_bytes(*b) * gain;
+            }
+            let frame = (i * 256) as u64;
+            let s = analyzer.process(&pcm, frame).unwrap();
+            if frame < 40 * 48000 {
+                count = s.beat_count;
+            } else if frame < 240 * 48000 {
+                checked += 1;
+                assert!(
+                    s.rhythm.is_some_and(|r| (r.bpm - 178.).abs() < 3.),
+                    "gain {gain}, frame {frame}, {:?}",
+                    s.rhythm
+                );
+            } else {
+                let pulses = s.beat_count - count;
+                assert!((588..=598).contains(&pulses), "{gain}: {pulses}");
+                break;
+            }
+        }
+        assert_eq!(checked, 37500);
+    }
+}
+
+#[test]
 fn quiet_clicks_set_tempo_without_boosting_public_levels_or_onsets() {
     let mut audio = Analyzer::new(48000, 1, 256).unwrap();
     let mut pcm = vec![0.; 48000 * 8];

@@ -629,7 +629,14 @@ impl Tracker {
                     self.challenger = p;
                     self.challenge_age = 0.;
                 } else if self.challenge_age >= p * 0.90 {
-                    candidate = Some((p, q));
+                    // A phase shift can lower support for the current grid.
+                    // Re-anchor instead of halving the tempo if the attacks
+                    // still support the intervening ticks of the slower grid.
+                    let fast = p * 0.5;
+                    let keep_tempo = (fast - self.period).abs() < self.period * 0.035
+                        && fast >= self.rate / 3.05
+                        && self.midpoint_hits(p) >= 3;
+                    candidate = Some((if keep_tempo { fast } else { p }, q));
                     self.alignment = Accents::default();
                 }
             }
@@ -720,15 +727,18 @@ impl Tracker {
         if extras >= 4 {
             return false;
         }
+        self.midpoint_hits(self.period) >= 3
+    }
+
+    fn midpoint_hits(&self, period: f32) -> usize {
         (0..4)
             .filter(|&i| {
-                let midpoint = (i as f32 + 0.5) * self.period;
+                let midpoint = (i as f32 + 0.5) * period;
                 self.ages[..self.len]
                     .iter()
                     .any(|&age| (age as f32 - midpoint).abs() < 0.016 * self.rate)
             })
             .count()
-            >= 3
     }
 
     fn remember(&mut self, accent: f32) {
