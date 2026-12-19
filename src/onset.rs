@@ -9,6 +9,7 @@ pub(crate) struct Detector {
     smoothing: f32,
     hold_hops: u32,
     remaining: u32,
+    rhythm_remaining: u32,
     pub(crate) high_flux: f32,
 }
 
@@ -22,6 +23,7 @@ impl Detector {
             smoothing: 1.0 - (-1.0 / (0.15 * hops_per_second)).exp(),
             hold_hops: (0.040 * hops_per_second).ceil() as u32,
             remaining: 0,
+            rhythm_remaining: 0,
             high_flux: 0.,
         }
     }
@@ -31,13 +33,23 @@ impl Detector {
         self.mean = 0.0;
         self.deviation = 0.0;
         self.remaining = 0;
+        self.rhythm_remaining = 0;
         self.high_flux = 0.;
     }
 
     /// Returns the L2 norm of positive magnitude changes (excluding DC)
     /// and a one-hop trigger. Strength is unbounded and remains live during hold.
-    pub(crate) fn update(&mut self, magnitudes: &[f32]) -> (f32, bool) {
+    #[cfg(test)]
+    fn update(&mut self, magnitudes: &[f32]) -> (f32, bool) {
+        let (strength, onset, _) = self.analyze(magnitudes, 1.);
+        (strength, onset)
+    }
+
+    pub(crate) fn analyze(&mut self, magnitudes: &[f32], gain: f32) -> (f32, bool, bool) {
         debug_assert_eq!(magnitudes.len(), BINS);
+        // Apply the same gain to both sides of each difference. Changing
+        // sensitivity alone must never create a transient.
+        let floor = 0.0026 / gain;
         let mut power = 0.0;
         let mut high = 0.;
         for (i, (prev, &current)) in self.previous.iter_mut().zip(magnitudes).enumerate().skip(1) {
@@ -45,7 +57,7 @@ impl Detector {
             // Relative changes across many high bins reveal short drum
             // transients even when the bass is compressed or sustained.
             if (16..180).contains(&i) && rise > 0. {
-                high += ((current + 0.0026) / (*prev + 0.0026)).ln();
+                high += ((current + floor) / (*prev + floor)).ln();
             }
             power += rise * rise;
             *prev = current;
@@ -54,16 +66,21 @@ impl Detector {
         self.high_flux = high / 164.;
         // Compare against earlier hops only. Keep learning through the 40 ms
         // hold so a single attack's tail contributes to the next threshold.
-        let threshold = (self.mean + 3.0 * self.deviation).max(0.004);
+        let threshold = self.mean + 3.0 * self.deviation;
         self.remaining = self.remaining.saturating_sub(1);
-        let onset = self.remaining == 0 && strength > threshold;
+        let onset = self.remaining == 0 && strength > threshold.max(0.004);
         if onset {
             self.remaining = self.hold_hops;
+        }
+        self.rhythm_remaining = self.rhythm_remaining.saturating_sub(1);
+        let rhythm = self.rhythm_remaining == 0 && strength > threshold.max(0.004 / gain);
+        if rhythm {
+            self.rhythm_remaining = self.hold_hops;
         }
         let delta = strength - self.mean;
         self.mean += self.smoothing * delta;
         self.deviation += self.smoothing * (delta.abs() - self.deviation);
-        (strength, onset)
+        (strength, onset, rhythm)
     }
 }
 

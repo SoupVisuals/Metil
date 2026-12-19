@@ -230,6 +230,7 @@ pub struct StreamCache {
     prev: u64,
     prefix: u64,
     matched: usize,
+    recent_tempo: Option<(f32, usize)>,
     pub buildup: f32,
     library: Library,
     analyzer: Analyzer,
@@ -269,6 +270,7 @@ impl StreamCache {
             prev: 0,
             prefix: 0,
             matched: 0,
+            recent_tempo: None,
             buildup: 0.,
             rate,
             channels,
@@ -337,6 +339,7 @@ impl StreamCache {
         self.prev = id;
     }
     pub fn gap(&mut self) {
+        self.recent_tempo = None;
         self.commit();
         self.prev = 0;
         self.matched = 0;
@@ -393,9 +396,23 @@ impl StreamCache {
             block: i.checked_sub(usize::from(delta < 0))?,
             lag: delta.rem_euclid(HOP as isize) as usize,
         };
-        (0..3)
-            .all(|back| self.matches(prints, pos, back))
-            .then_some(pos)
+        // Similar sustained notes can share all three sign signatures.
+        // Require the aligned RMS envelope to agree up to a common gain
+        // before a candidate can split the live recording.
+        let mut gain = 0.;
+        for back in 0..3 {
+            if !self.matches(prints, pos, back) {
+                return None;
+            }
+            let end = self.history.len() - pos.lag - back * HOP;
+            let ratio = mono_rms(&self.history[end - HOP..end]) / prints[pos.block - back].rms;
+            if back == 0 {
+                gain = ratio;
+            } else if (ratio - gain).abs() > 0.01 * gain {
+                return None;
+            }
+        }
+        Some(pos)
     }
     fn pending_match(&self, p: Print) -> bool {
         self.prints.len() >= MIN_RUN
@@ -538,10 +555,29 @@ impl StreamCache {
         snapshot.generation = self.generation;
         snapshot.beat_count = self.beats;
         snapshot.end_frame = Some(self.first);
+        // Only adjust published BPM, never the live history used to build segments.
+        self.guard_tempo(&mut snapshot, next.is_some());
         if self.silent > 0 {
             return (Snapshot::default(), false);
         }
         (snapshot, next.is_some())
+    }
+
+    fn guard_tempo(&mut self, snapshot: &mut Snapshot, hit: bool) {
+        // Allow two fingerprint windows for recognition after a short interruption.
+        // A single accidental match must not extend the grace period.
+        const WINDOW: usize = 8;
+        if hit && self.matched >= WINDOW {
+            self.recent_tempo = snapshot.rhythm.map(|r| (r.bpm, WINDOW));
+        } else if let Some((bpm, left)) = self.recent_tempo {
+            self.recent_tempo = (left > 1).then_some((bpm, left - 1));
+            if !hit
+                && let Some(r) = &mut snapshot.rhythm
+                && (r.bpm - bpm).abs() > 0.10 * bpm
+            {
+                r.bpm = bpm;
+            }
+        }
     }
 
     // Keep levels, spectrum and attacks from live PCM. All event timestamps
@@ -640,6 +676,46 @@ mod tests {
             .filter(|b| cache.process(&b[..]).1)
             .count()
     }
+    #[test]
+    fn tempo_guard_expires_without_changing_phase_or_events() {
+        let mut c = StreamCache::open(None, 48000, 1).unwrap();
+        let mut s = Snapshot {
+            rhythm: Some(metil::Rhythm {
+                bpm: 105.,
+                phase: 0.5,
+                confidence: 0.67,
+            }),
+            ..Default::default()
+        };
+        c.matched = 32;
+        c.guard_tempo(&mut s, true);
+        c.matched = 0;
+        let live = metil::Rhythm {
+            bpm: 84.,
+            phase: 0.02,
+            confidence: 0.68,
+        };
+        s.last_beat_frame = Some(123);
+        for i in 0..9 {
+            s.rhythm = Some(live);
+            c.guard_tempo(&mut s, false);
+            assert_eq!(
+                s.rhythm,
+                Some(metil::Rhythm {
+                    bpm: if i < 8 { 105. } else { 84. },
+                    ..live
+                })
+            );
+            assert_eq!(s.last_beat_frame, Some(123));
+        }
+        c.matched = 32;
+        c.guard_tempo(&mut s, true);
+        c.gap();
+        s.rhythm.as_mut().unwrap().bpm = 155.;
+        c.guard_tempo(&mut s, false);
+        assert_eq!(s.rhythm.unwrap().bpm, 155.);
+    }
+
     #[test]
     fn a_confidence_dip_on_the_beat_cannot_switch_the_clock() {
         let mut c = StreamCache::open(None, 48000, 1).unwrap();

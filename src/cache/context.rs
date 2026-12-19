@@ -300,6 +300,72 @@ fn align_accents(data: &mut [Feature], rate: usize) {
                 continue;
             }
         }
+        // The strongest pulse may lie on either parity of the grid or
+        // between ticks. Skip the first two ticks to leave room for rise().
+        if period * 124 <= rate * 60
+            && let Some(slot) = crate::music::binary_accent(
+                run[2..]
+                    .windows(2)
+                    .map(|w| (rise(w[0]), rise((w[0] + w[1]) / 2))),
+                None,
+            )
+        {
+            let shifted = slot % 2 == 1;
+            let parity = slot / 2;
+            for (i, w) in run.windows(2).enumerate() {
+                let span = w[1] - w[0];
+                let anchor = w[0] + if shifted { span / 2 } else { 0 };
+                let strong = i % 2 == parity;
+                for (j, f) in data[w[0] / HOP..w[1] / HOP].iter_mut().enumerate() {
+                    let block = w[0] / HOP + j;
+                    f.cue.beat = (strong && block == anchor / HOP).then_some((anchor % HOP) as u16);
+                    if let Some(r) = &mut f.cue.rhythm {
+                        let elapsed = ((block + 1) * HOP - 1) as f32 - anchor as f32;
+                        r.phase = (elapsed / (2 * span) as f32 + if strong { 0. } else { 0.5 })
+                            .rem_euclid(1.);
+                        r.bpm *= 0.5;
+                    }
+                }
+            }
+            let last = run.len() - 1;
+            let end = run[last] / HOP;
+            let weak = last % 2 != parity;
+            if shifted || weak {
+                data[end].cue.beat = None;
+            }
+            if let Some(r) = &mut data[end].cue.rhythm {
+                r.phase = (r.phase * 0.5 + if weak { 0.5 } else { 0. }
+                    - if shifted { 0.25 } else { 0. })
+                .rem_euclid(1.);
+                r.bpm *= 0.5;
+            }
+            // A short opening grid can end with a half-tick phase correction.
+            // Revisit it only when its ticks fit this same subdivision. Reuse
+            // the onset check so extrapolation cannot fill an opening rest.
+            let prefix = start + 1 - run.len();
+            let first = run[parity]
+                + if shifted {
+                    (run[parity + 1] - run[parity]) / 2
+                } else {
+                    0
+                };
+            if prefix <= 8
+                && first < 6 * rate
+                && beats[..prefix].iter().all(|&t| {
+                    let steps = (first - t) as f32 / period as f32;
+                    (steps - steps.round()).abs() < 0.10
+                })
+            {
+                let opening = &mut data[..=first / HOP];
+                for f in &mut opening[..first / HOP] {
+                    f.cue.beat = None;
+                    f.cue.rhythm = None;
+                }
+                restore_history(opening, rate);
+            }
+            start += 1;
+            continue;
+        }
         let mut on = 0.;
         let mut off = 0.;
         let mut wins = 0;

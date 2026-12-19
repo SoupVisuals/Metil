@@ -3,6 +3,62 @@ mod correlation;
 mod grids;
 pub(crate) use correlation::Correlation;
 
+// Follow loud 128-frame RMS peaks rather than lifting every gap between notes.
+// This gain belongs only to the rhythm estimators, never the playback signal.
+#[derive(Default)]
+pub(crate) struct RhythmGain {
+    envelope: f32,
+    peak: f32,
+    quiet: f32,
+    boost: f32,
+}
+
+impl RhythmGain {
+    pub fn update(&mut self, rms: f32, peak: f32, dt: f32) -> f32 {
+        self.envelope = rms.max(self.envelope * (1. - dt / 6.));
+        self.peak = peak.max(self.peak * (1. - dt / 6.));
+        // Keep short rests intact, but release boost over sustained room noise.
+        const FLOOR: f32 = 0.0015;
+        self.quiet = if rms < FLOOR { self.quiet + dt } else { 0. };
+        let target = if self.envelope < FLOOR || self.quiet > 0.25 {
+            1.
+        } else {
+            // Leave strong percussion and full-level music alone. Fade out
+            // compensation across the 0.15..0.20 RMS range.
+            let headroom = (1. / self.peak).max(1.);
+            let mix = ((0.20 - self.envelope) / 0.05).clamp(0., 1.);
+            1. + mix * ((0.42 / self.envelope).clamp(1., 48.).min(headroom) - 1.)
+        };
+        let tau = if target > 1. + self.boost {
+            0.075
+        } else {
+            0.020
+        };
+        self.boost += (target - 1. - self.boost) * (dt / tau);
+        1. + self.boost
+    }
+}
+
+#[test]
+fn gain_respects_noise_floor_pauses_and_full_scale() {
+    let mut gain = RhythmGain::default();
+    let dt = 128. / 48000.;
+    for _ in 0..500 {
+        assert_eq!(gain.update(0.0008, 0.002, dt), 1.);
+    }
+    for _ in 0..500 {
+        assert!((1.0..=48.).contains(&gain.update(0.005, 0.015, dt)));
+    }
+    assert!(gain.update(0.005, 0.015, dt) > 40.);
+    for _ in 0..300 {
+        gain.update(0.0008, 0.002, dt);
+    }
+    assert!(gain.update(0., 0., dt) < 1.001);
+    for _ in 0..500 {
+        assert!(gain.update(0.3, 1., dt) < 1.001);
+    }
+}
+
 /// Independent percussion input. A vocal onset must not consume the cooldown
 /// of a quieter kick arriving a few milliseconds later.
 #[derive(Default)]
@@ -742,6 +798,34 @@ impl Atmosphere {
     }
 }
 
+// A fast grid can follow a subdivision, including one displaced by half
+// a tick. Compare both parities on both phases. Allow syncopated exceptions,
+// but require the winning phase to dominate across the entire window.
+pub(crate) fn binary_accent(
+    mut pairs: impl Iterator<Item = (f32, f32)>,
+    previous: Option<usize>,
+) -> Option<usize> {
+    let mut sums = [0.; 4];
+    let mut wins = [0; 4];
+    let mut groups = 0;
+    while let (Some((a, b)), Some((c, d))) = (pairs.next(), pairs.next()) {
+        let group = [a, b, c, d];
+        for j in 0..4 {
+            sums[j] += group[j];
+            wins[j] += usize::from(group[j] > 1.5 * group[j ^ 2]);
+        }
+        groups += 1;
+    }
+    (0..4).find(|&j| {
+        let keep = previous == Some(j);
+        let other = sums[j ^ 1] + sums[j ^ 3];
+        groups >= 8
+            && wins[j] * 6 >= groups * if keep { 3 } else { 4 }
+            && sums[j] > sums[j ^ 2] * if keep { 1.25 } else { 1.8 }
+            && sums[j] + sums[j ^ 2] > 1.35 * other
+    })
+}
+
 // The tempo estimator can lock onto every second subdivision in compound
 // meter. Require a repeating accent every third subdivision before switching.
 // Each input pair contains rises at a pulse and its following midpoint.
@@ -890,7 +974,15 @@ impl Accents {
                     }
                     // A double-time lock needs eight alternating pairs of
                     // accents. Never halve a grid on the strength of a fill.
-                    if !self.shifted && r.bpm >= 124. {
+                    let previous = self.half.map(|i| i * 2 + usize::from(self.shifted));
+                    let grouped = (r.bpm >= 124.)
+                        .then(|| binary_accent(self.pairs.iter().copied(), previous))
+                        .flatten();
+                    if let Some(slot) = grouped {
+                        self.half = Some(slot / 2);
+                        self.shifted = slot % 2 == 1;
+                        emit = beat && !self.shifted;
+                    } else if !self.shifted && r.bpm >= 124. {
                         let mut votes = [0; 2];
                         for pair in self.pairs.as_chunks::<2>().0 {
                             for i in 0..2 {
@@ -904,7 +996,7 @@ impl Accents {
                     } else {
                         self.half = None;
                     }
-                    if wins >= MIN_WINS && off > on * MIN_RATIO {
+                    if grouped.is_none() && wins >= MIN_WINS && off > on * MIN_RATIO {
                         // Skip one pulse at the transition to avoid a double flash.
                         self.half = None;
                         self.shifted = !self.shifted;
@@ -925,7 +1017,11 @@ impl Accents {
                 r.phase = ((slot as f32 + 2. * r.phase) / 3.).fract();
             }
         } else if let Some(strong) = self.half {
-            let weak = self.count % 2 != strong;
+            let late = self.shifted && r.phase < 0.5;
+            let weak = (self.count + usize::from(late)) % 2 != strong;
+            if self.shifted {
+                r.phase = (r.phase + 0.5).fract();
+            }
             r.bpm *= 0.5;
             r.phase = (r.phase + if weak { 1. } else { 0. }) * 0.5;
             emit &= !weak;
@@ -941,6 +1037,34 @@ const MIN_RATIO: f32 = 1.35;
 #[cfg(test)]
 mod alignment_tests {
     use super::{Accents, Rhythm};
+
+    #[test]
+    fn syncopation_keeps_the_main_pulse_on_either_phase() {
+        for offset in [0, 72, 144, 216] {
+            let mut grid = Accents::default();
+            for hop in 0..40 * 144 {
+                let mut rhythm = Some(Rhythm {
+                    bpm: 150.,
+                    phase: (hop % 144) as f32 / 144.,
+                    confidence: 1.,
+                });
+                let level = match (hop + 1152 - offset) % 1152 {
+                    0 | 288 | 576 | 864 => 0.5,
+                    144 => 0.6,
+                    432 | 720 | 1008 => 0.08,
+                    _ => 0.,
+                };
+                let pulse = grid.update(level, 360., &mut rhythm, hop % 144 == 0);
+                if hop >= 18 * 144 {
+                    assert_eq!(rhythm.unwrap().bpm, 75.);
+                    assert_eq!(pulse, hop % 288 == offset);
+                    if pulse {
+                        assert_eq!(rhythm.unwrap().phase, 0.);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn repeated_midpoints_shift_phase_without_double_flashes() {

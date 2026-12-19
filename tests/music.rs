@@ -1,5 +1,24 @@
 use metil::{Analyzer, Snapshot};
 
+#[test]
+fn quiet_clicks_set_tempo_without_boosting_public_levels_or_onsets() {
+    let mut audio = Analyzer::new(48000, 1, 256).unwrap();
+    let mut pcm = vec![0.; 48000 * 8];
+    for x in pcm.iter_mut().step_by(24000) {
+        *x = 0.03;
+    }
+    let mut last = Snapshot::default();
+    for (i, block) in pcm.chunks(256).enumerate() {
+        last = audio.0.process(block, (i * 256) as u64).unwrap();
+        assert_eq!(last.peak, block.iter().copied().fold(0., f32::max));
+        assert_eq!(last.rms, last.peak / 16.);
+        assert!(last.attack < 0.004);
+        assert!(last.spectrum.iter().all(|&x| x < 0.001));
+        assert_eq!(audio.1.read(&mut [Default::default(); 4]).1, 0);
+    }
+    assert!(last.rhythm.is_some_and(|r| (r.bpm - 120.).abs() < 1.));
+}
+
 fn clicks(rate: u32, bpm: u32, size: usize) -> Snapshot {
     let mut pcm = vec![0.; rate as usize * 9];
     let step = (60 * rate / bpm) as usize;

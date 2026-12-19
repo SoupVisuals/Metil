@@ -2,6 +2,8 @@ mod audio;
 mod bass;
 mod capture;
 mod gpu;
+#[cfg(test)]
+mod loopback;
 mod manifest;
 mod meter;
 mod monitor;

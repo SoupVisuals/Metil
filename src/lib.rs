@@ -115,6 +115,13 @@ impl Reader {
     }
 }
 
+fn rhythm_bins<'a>(bins: &[f32], gain: f32, dst: &'a mut [f32]) -> &'a [f32] {
+    for (out, &bin) in dst.iter_mut().zip(bins) {
+        *out = bin * gain;
+    }
+    dst
+}
+
 pub struct Analyzer {
     channels: usize,
     max_frames: usize,
@@ -122,6 +129,7 @@ pub struct Analyzer {
     long: Window<2048>,
     bands: Bands,
     detector: Detector,
+    rhythm_gain: music::RhythmGain,
     tracker: music::Tracker,
     correlation: music::Correlation,
     reserve: music::Tracker,
@@ -132,6 +140,7 @@ pub struct Analyzer {
     spectrum_dt: f32,
     phase: usize,
     hop_energy: f32,
+    hop_peak: f32,
     latest: Snapshot,
     snapshots: Input<Snapshot>,
     events: Producer<Onset>,
@@ -163,6 +172,7 @@ impl Analyzer {
                 long: Window::new(channels),
                 bands: Bands::new(sample_rate),
                 detector: Detector::new(sample_rate),
+                rhythm_gain: Default::default(),
                 tracker: music::Tracker::new(sample_rate),
                 correlation: Default::default(),
                 reserve: music::Tracker::new(sample_rate),
@@ -173,6 +183,7 @@ impl Analyzer {
                 spectrum_dt: 512. / sample_rate as f32,
                 phase: 0,
                 hop_energy: 0.,
+                hop_peak: 0.,
                 latest,
                 snapshots: input,
                 events: producer,
@@ -186,6 +197,7 @@ impl Analyzer {
         self.short.reset();
         self.long.reset();
         self.detector.reset();
+        self.rhythm_gain = Default::default();
         self.tracker.reset();
         self.correlation = Default::default();
         self.reserve.reset();
@@ -194,6 +206,7 @@ impl Analyzer {
         self.percussion = Default::default();
         self.atmosphere = Default::default();
         self.hop_energy = 0.;
+        self.hop_peak = 0.;
         self.phase = 0;
         self.latest = Snapshot {
             generation: self.latest.generation.wrapping_add(1),
@@ -228,32 +241,44 @@ impl Analyzer {
                 peak = peak.max(x.abs());
                 sum += f64::from(x) * f64::from(x);
                 self.hop_energy += x * x;
+                self.hop_peak = self.hop_peak.max(x.abs());
             }
             self.short.push(frame);
             self.long.push(frame);
             self.phase += 1;
             if self.phase.is_multiple_of(128) {
                 let short = self.short.magnitudes();
-                let (strength, triggered) = self.detector.update(short);
+                let level =
+                    (std::mem::take(&mut self.hop_energy) / (128 * self.channels) as f32).sqrt();
+                let gain = self.rhythm_gain.update(
+                    level,
+                    std::mem::take(&mut self.hop_peak),
+                    self.spectrum_dt * 0.25,
+                );
+                let (strength, triggered, rhythm_onset) = self.detector.analyze(short, gain);
                 self.latest.attack = strength;
-                self.tracker.observe_flux(&mut self.correlation, strength);
+                self.tracker
+                    .observe_flux(&mut self.correlation, strength * gain);
                 let long = (self.phase == 512).then(|| self.long.magnitudes());
+                let mut scaled_short = [0.; 129];
+                let mut scaled_long = [0.; 400];
+                let short = rhythm_bins(short, gain, &mut scaled_short);
+                let rhythm_long = long.map(|bins| rhythm_bins(bins, gain, &mut scaled_long));
                 let percussion = self.percussion.advance(
                     short,
-                    long,
-                    triggered,
+                    rhythm_long,
+                    rhythm_onset,
                     self.detector.high_flux,
                     self.tracker.parameters(),
                     self.spectrum_dt * 0.25,
                 );
-                let level =
-                    (std::mem::take(&mut self.hop_energy) / (128 * self.channels) as f32).sqrt();
+                let level = level * gain;
                 let primary = self
                     .tracker
                     .advance(percussion, &self.percussion, level, false);
                 let (rhythm, beat) = self.filtered.advance(
                     &mut self.reserve,
-                    long,
+                    rhythm_long,
                     &self.percussion,
                     level,
                     self.spectrum_dt,

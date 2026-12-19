@@ -7,6 +7,86 @@ const RATE: usize = 48000;
 const STEP: usize = 75; // 150 BPM
 
 #[test]
+#[ignore = "requires ffmpeg and music/Mockingbird.mp3"]
+fn mockingbird_groups_syncopated_subdivisions() {
+    // Approximate main accents measured on this recording. Check phase as
+    // well as tempo: an offset of one eighth note is still the wrong grid.
+    let period = 60. / 84.6;
+    for rate in [44100, 48000] {
+        let decoded = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-i",
+                "music/Mockingbird.mp3",
+                "-ar",
+                &rate.to_string(),
+                "-ac",
+                "2",
+                "-f",
+                "f32le",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        let mut pcm: Vec<_> = decoded
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        drop(decoded);
+        for gain in [1., 0.12] {
+            for v in &mut pcm {
+                *v *= gain;
+            }
+            let (mut analyzer, _) = metil::Analyzer::new(rate, 2, HOP).unwrap();
+            let mut track = Track::analyze(&pcm, rate, 2).unwrap();
+            track.refine_context().unwrap();
+            let mut counts = [0; 2];
+            let mut pulses = [Vec::new(), Vec::new()];
+            for (i, block) in pcm.chunks(2 * HOP).enumerate() {
+                let live = analyzer.process(block, (i * HOP) as u64).unwrap();
+                let local = track.at(live.end_frame.unwrap() - 1).unwrap();
+                for (j, s) in [live, local].iter().enumerate() {
+                    if s.beat_count != counts[j] {
+                        counts[j] = s.beat_count;
+                        pulses[j].push(s.last_beat_frame.unwrap() as f64 / rate as f64);
+                    }
+                }
+            }
+            for (j, p) in pulses.iter().enumerate() {
+                let stable: Vec<_> = p
+                    .iter()
+                    .copied()
+                    .filter(|&t| (10.0..248.).contains(&t))
+                    .collect();
+                let aligned = stable
+                    .iter()
+                    .filter(|&&t| {
+                        let n = (t - 0.30) / period;
+                        (n - n.round()).abs() * period < 0.05
+                    })
+                    .count();
+                println!(
+                    "{rate} {gain} path {j}: {} pulses, {aligned}/{} aligned",
+                    p.len(),
+                    stable.len(),
+                );
+                assert!((330..=340).contains(&stable.len()) && aligned >= 330);
+                if j == 1 {
+                    assert!((p[0] - 0.30).abs() < 0.05);
+                    assert!(p.windows(2).all(|w| (w[1] - w[0] - period).abs() < 0.05));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires ffmpeg and music/Careful Now.mp3"]
 fn careful_now() {
     for rate in [44100u32, 48000] {
@@ -38,6 +118,26 @@ fn careful_now() {
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
+        // Sensitivity must not depend on the mixer volume. Verify both
+        // acquisition time and pulse count, including the quiet intro.
+        for gain in [0.03, 0.06, 0.12, 0.25, 0.5, 1.] {
+            let (mut analyzer, _) = metil::Analyzer::new(rate, 2, 256).unwrap();
+            let mut first = None;
+            let mut beats = 0;
+            for (i, samples) in pcm[..12 * rate as usize * 2].chunks(512).enumerate() {
+                let block: Vec<_> = samples.iter().map(|x| x * gain).collect();
+                let s = analyzer.process(&block, (i * 256) as u64).unwrap();
+                if let Some(r) = s.rhythm {
+                    first.get_or_insert((s.end_frame.unwrap() as f32 / rate as f32, r.bpm));
+                }
+                beats = s.beat_count;
+            }
+            println!("{rate} Hz gain {gain}: {first:?}, {beats} beats");
+            // At the lowest level some introductory notes approach the noise floor.
+            let (deadline, minimum) = if gain < 0.05 { (5., 13) } else { (3., 16) };
+            assert!(first.is_some_and(|(t, bpm)| t < deadline && (bpm - 105.).abs() < 2.));
+            assert!((minimum..=18).contains(&beats));
+        }
         let (mut live, _) = metil::Analyzer::new(rate, 2, 256).unwrap();
         let mut track = Track::analyze(&pcm, rate, 2).unwrap();
         track.refine_context().unwrap();
