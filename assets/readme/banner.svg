@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="240" viewBox="0 0 900 240" role="img" aria-labelledby="title">
+  <title id="title">Metil by padej_</title>
+  <style>
+    .left, .right {
+      transform-origin: 179px 138px;
+      animation: left 5.8s ease-in-out infinite;
+    }
+    .right { animation-name: right }
+    @keyframes left {
+      0%, 100% { transform: none }
+      47% { transform: rotate(-6deg) translateX(-5px) }
+    }
+    @keyframes right {
+      0%, 100% { transform: none }
+      47% { transform: rotate(6deg) translateX(5px) }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .left, .right { animation: none }
+    }
+    @media (prefers-color-scheme: dark) {
+      .waveform { fill: #A4E6FF }
+      .byline { fill: #5DC2F4 }
+      .project { fill: #F3F6FC }
+      .summary { fill: #B8C8DB }
+    }
+  </style>
+  <g transform="translate(33 0)" fill="#249BD8">
+    <polygon points="66,164 183,132 285,166 151,206" opacity=".27"/>
+    <g class="left">
+      <polygon points="10,74 168,26 183,132 151,206" opacity=".24"/>
+      <polygon points="10,74 124,121 66,164" opacity=".51"/>
+    </g>
+    <g class="right">
+      <polygon points="168,26 339,78 151,206 183,132" opacity=".26"/>
+      <polygon points="168,26 339,78 252,112" opacity=".67"/>
+    </g>
+    <svg x="133" y="70" width="78" height="78" viewBox="1013.467 716 100.00000000000011 100">
+      <g transform="matrix(1, 0, 0, 1, 1013.467, 716)">
+        <g class="waveform" fill="#064B75" transform="scale(.1953125)">
+          <path d="M64 228C42 228 26 244 26 267Q26 277 28 291C31 312 43 325 64 325S98 312 101 291Q103 277 103 267C103 244 86 228 64 228Z"/>
+          <path d="M160 98C136 98 122 115 122 141C122 176 127 211 127 256S122 338 122 371C122 397 136 414 160 414S199 397 199 371C199 338 194 301 194 256S199 176 199 141C199 115 184 98 160 98Z"/>
+          <path d="M256 197C233 197 217 215 217 239C217 259 221 278 221 299C221 324 235 341 256 341S292 324 292 299C292 278 296 259 296 239C296 215 279 197 256 197Z"/>
+          <path d="M352 130C328 130 313 148 313 175C313 203 317 233 317 261S313 315 313 339C313 365 328 382 352 382S391 365 391 339C391 315 387 291 387 261S391 203 391 175C391 148 376 130 352 130Z"/>
+          <path d="M448 197C424 197 409 215 409 240Q409 254 411 269C413 291 426 305 448 305S482 291 484 269Q486 254 486 240C486 215 471 197 448 197Z"/>
+        </g>
+      </g>
+    </svg>
+  </g>
+  <text class="byline" x="438" y="69" fill="#096896" font-family="ui-monospace, Consolas, monospace" font-size="15" font-weight="600" letter-spacing="2.2">padej_</text>
+  <g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+    <text class="project" x="436" y="126" fill="#1C2934" font-size="55" font-weight="900">Metil</text>
+    <text class="summary" x="438" y="163" fill="#4F6072" font-size="21" font-weight="600">Real-time music analysis for visuals</text>
+  </g>
+</svg>

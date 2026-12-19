@@ -177,8 +177,8 @@ fn play(
         }
         if fed >= next {
             next += stride;
-            let a = direct.map(|e| e.label().0);
-            let b = capture.emotion.map(|e| e.label().0);
+            let a = direct.map(|e| e.label());
+            let b = capture.emotion.map(|e| e.label());
             println!(
                 "{t:.2}s gen={} rms={:.4} bpm={:.2} beats={} file={a:?} loopback={b:?}",
                 s.generation,

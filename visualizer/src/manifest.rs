@@ -7,6 +7,7 @@ use std::{
 };
 
 const FILE: &str = "manifest.json";
+const PRIOR_SYSTEM: &str = "5132045df7da7414c22709d4c3f02a23fd72a236d7ecf07f535e17eb45f2ea5c";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Cache {
@@ -51,9 +52,12 @@ impl Cache {
         if old == *current {
             return Ok(());
         }
+        // The two-tier policy still reads the preceding fingerprint/Track
+        // format. Only migrate this specific revision with identical analysis.
+        let compatible = self == Self::System && old["system"] == PRIOR_SYSTEM;
         let reset = old["schema"] != current["schema"]
             || old["local"] != current["local"]
-            || old["system"] != current["system"];
+            || (!compatible && old["system"] != current["system"]);
         let audio = reset || old["analysis"] != current["analysis"];
         let mood = reset || old["mood"] != current["mood"];
         let mut removed = 0;
@@ -160,6 +164,10 @@ mod tests {
         Cache::System.prepare(dir.path()).unwrap();
         assert!(path.exists());
         let mut old: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        old["system"] = json!(PRIOR_SYSTEM);
+        fs::write(&manifest, old.to_string()).unwrap();
+        Cache::System.prepare(dir.path()).unwrap();
+        assert!(path.exists());
         old["system"] = json!("old");
         fs::write(&manifest, old.to_string()).unwrap();
         let lock = fs::File::options()

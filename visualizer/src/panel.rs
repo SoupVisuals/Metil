@@ -218,7 +218,7 @@ fn detector(f: Frame, last: Option<Frame>, held: bool) -> Div {
 }
 
 fn mood_card(profile: Option<radar::Profile>, emotion: Option<Emotion>) -> Div {
-    let (label, color) = profile.map_or(("—", 0x98a9c4), |p| p.live_label());
+    let (label, color) = profile.map_or(("—", 0x98a9c4), |p| p.label);
     let colors = profile.map_or([0x789adc, 0x72e7ea], |p| p.colors);
     let caption = if emotion.is_some() {
         "MERT+  ·  LIVE"
@@ -229,7 +229,7 @@ fn mood_card(profile: Option<radar::Profile>, emotion: Option<Emotion>) -> Div {
         .child(line(title(caption), label, color))
         .child(div().flex().justify_center().child(radar::view(
             profile.map_or([0.; 6], |p| p.weights),
-            profile.map(|p| p.leader()),
+            profile.map(|p| p.active),
             colors,
         )))
         .child(div().h(px(3.)).rounded_full().bg(linear_gradient(
@@ -240,10 +240,13 @@ fn mood_card(profile: Option<radar::Profile>, emotion: Option<Emotion>) -> Div {
         .child(line(
             div()
                 .font_family("Segoe UI")
+                .text_color(rgb(color))
                 .child(profile.map_or("—", |p| p.name)),
-            emotion.map_or(String::new(), |e| {
-                format!("V {:.2}  A {:.2}", e.valence, e.arousal)
-            }),
+            div().font_family("Segoe UI").text_size(px(11.)).child(
+                emotion.map_or(String::new(), |e| {
+                    format!("Окраска {:.2}   Энергия {:.2}", e.valence, e.arousal)
+                }),
+            ),
             WHITE,
         ))
 }

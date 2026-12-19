@@ -1,5 +1,4 @@
-//! Single background consumer. Superseded catalogs can be skipped because
-//! every update describes the entire current bounded set of immutable segments.
+//! Context updates can be coalesced. Disk operations must remain ordered.
 use super::{Library, Segment};
 use metil::cache::{Cue, analyze_context};
 use std::{
@@ -8,6 +7,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
 };
@@ -17,10 +17,18 @@ type Results = HashMap<u64, Arc<[Cue]>>;
 type Chains = HashMap<Vec<u64>, Vec<Arc<[Cue]>>>;
 
 pub(super) struct Background {
+    writable: Arc<AtomicBool>,
+    disk: Option<SyncSender<Job>>,
+    pub loaded: Receiver<(u64, Option<Segment>)>,
     jobs: triple_buffer::Input<Catalog>,
     results: triple_buffer::Output<Results>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+enum Job {
+    Load(u64),
+    Save(Arc<Segment>, Vec<u64>),
 }
 
 fn refine(catalog: &Catalog, previous: &mut Chains) -> Results {
@@ -78,7 +86,12 @@ fn refine(catalog: &Catalog, previous: &mut Chains) -> Results {
 }
 
 impl Background {
-    pub fn new(dir: Option<PathBuf>, library: &Library) -> std::io::Result<Self> {
+    pub fn new(dir: Option<PathBuf>, rate: u32, channels: usize) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(12);
+        let writable = Arc::new(AtomicBool::new(dir.is_some()));
+        let can_save = writable.clone();
+        let disk = dir.as_ref().map(|_| tx);
+        let (ready, loaded) = mpsc::channel();
         let (jobs, mut input) = triple_buffer::triple_buffer(&Catalog::new());
         let (mut output, results) = triple_buffer::triple_buffer(&Results::new());
         let stop = Arc::new(AtomicBool::new(false));
@@ -86,70 +99,96 @@ impl Background {
         let worker = thread::Builder::new()
             .name("metil-context".into())
             .spawn(move || {
-                let mut files = HashMap::new();
-                let mut writable = true;
                 let mut chains = Chains::new();
                 loop {
                     thread::park();
                     let done = ending.load(Ordering::Acquire);
-                    if input.update() {
-                        let catalog = input.read();
-                        if let Some(dir) = &dir {
-                            let ids: HashSet<_> = catalog.iter().map(|s| s.id).collect();
-                            files.retain(|id, path| {
-                                if ids.contains(id) {
-                                    return true;
+                    if let Some(dir) = &dir {
+                        let path = |id: u64| dir.join(format!("{id:020}.bin"));
+                        while let Ok(job) = rx.try_recv() {
+                            match job {
+                                Job::Load(id) => {
+                                    if !done {
+                                        let _ = ready
+                                            .send((id, Segment::load(path(id), rate, channels)));
+                                    }
                                 }
-                                let _ = std::fs::remove_file(path);
-                                false
-                            });
-                            for s in catalog.iter() {
-                                if files.contains_key(&s.id) {
-                                    continue;
-                                }
-                                if let Some(path) = &s.path {
-                                    files.insert(s.id, path.clone());
-                                } else if writable {
+                                Job::Save(s, expired) if can_save.load(Ordering::Relaxed) => {
                                     match s.save(dir) {
-                                        Ok(path) => {
-                                            files.insert(s.id, path);
+                                        Ok(_) => {
+                                            for id in expired {
+                                                if let Err(err) = std::fs::remove_file(path(id))
+                                                    && err.kind() != std::io::ErrorKind::NotFound
+                                                {
+                                                    eprintln!(
+                                                        "System cache eviction failed: {err}"
+                                                    );
+                                                    can_save.store(false, Ordering::Relaxed);
+                                                }
+                                            }
                                         }
                                         Err(err) => {
-                                            writable = false;
-                                            eprintln!(
-                                                "System cache switched to memory only: {err}"
-                                            );
+                                            eprintln!("System cache write failed: {err}");
+                                            can_save.store(false, Ordering::Relaxed);
                                         }
                                     }
                                 }
+                                Job::Save(..) => (),
                             }
                         }
-                        if !done {
-                            output.write(refine(catalog, &mut chains));
-                        }
+                    }
+                    if !done && input.update() {
+                        output.write(refine(input.read(), &mut chains));
                     }
                     if done {
                         break;
                     }
                 }
             })?;
-        let mut bg = Self {
+        Ok(Self {
+            writable,
+            disk,
+            loaded,
             jobs,
             results,
             stop,
             worker: Some(worker),
-        };
-        bg.submit(library);
-        Ok(bg)
+        })
     }
-    pub fn submit(&mut self, library: &Library) {
-        self.jobs.write(
-            library
-                .order
-                .iter()
-                .map(|id| library.segments[id].clone())
-                .collect(),
-        );
+    pub fn persistent(&self) -> bool {
+        self.writable.load(Ordering::Relaxed)
+    }
+    fn queue(&self, job: Job) -> bool {
+        if !self
+            .disk
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(job).is_ok())
+        {
+            return false;
+        }
+        self.worker.as_ref().unwrap().thread().unpark();
+        true
+    }
+    pub fn load(&self, id: u64) -> bool {
+        self.queue(Job::Load(id))
+    }
+    pub fn save(&self, s: Arc<Segment>, expired: Vec<u64>) -> bool {
+        self.queue(Job::Save(s, expired))
+    }
+    pub fn submit(&mut self, library: &Library, id: u64) {
+        // Refine only the replay and its immediate neighbours. A never
+        // repeated stream does not schedule context analysis at all.
+        let current = &library.segments[&id];
+        let mut catalog = vec![current.clone()];
+        for s in library.segments.values() {
+            if s.prev == id || s.next == id || current.prev == s.id || current.next == s.id {
+                catalog.push(s.clone());
+                if catalog.len() == 3 {
+                    break;
+                }
+            }
+        }
+        self.jobs.write(catalog);
         self.worker.as_ref().unwrap().thread().unpark();
     }
     pub fn get(&mut self, id: u64, block: usize) -> Option<Cue> {

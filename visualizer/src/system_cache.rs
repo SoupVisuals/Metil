@@ -1,16 +1,18 @@
 //! Loopback has no track id or transport clock. Confirm a position from
 //! the sound itself, then verify every block before using its snapshot.
 mod background;
+mod retention;
 use background::Background;
 use metil::{
     Analyzer, Onset, Reader, Snapshot,
     cache::{Cue, HOP, Track},
 };
+use retention::Retention;
 use std::sync::Arc;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,6 +21,7 @@ use tempfile::NamedTempFile;
 const CHUNK: usize = 2048;
 const MIN_RUN: usize = 64;
 const MAX_BLOCKS: usize = 256 * 1024;
+const RECENT: usize = 14 * CHUNK;
 const MAGIC: &[u8; 8] = b"MSYS0003";
 const HEADER: usize = 8 + 4 + 32;
 
@@ -62,6 +65,7 @@ struct Segment {
     prints: Vec<Print>,
     track: Track,
 }
+type SegmentHeader = (u64, u64, u64, Vec<Print>, fs::File, blake3::Hash);
 
 impl Segment {
     fn cue(&self, block: usize, background: &mut Option<Background>) -> Cue {
@@ -103,7 +107,9 @@ impl Segment {
         Ok(path)
     }
 
-    fn load(path: PathBuf, rate: u32, channels: usize) -> Option<Self> {
+    // Startup reads only the checksummed fingerprints. Decode the much
+    // larger Track payload on the background thread after recognition.
+    fn header(path: &Path) -> Option<SegmentHeader> {
         let id: u64 = path.file_stem()?.to_str()?.parse().ok()?;
         if id == u64::MAX || path.file_stem()? != format!("{id:020}").as_str() {
             return None;
@@ -111,7 +117,9 @@ impl Segment {
         if path.metadata().ok()?.len() > 600_000 {
             return None;
         }
-        let data = fs::read(&path).ok()?;
+        let mut file = fs::File::open(path).ok()?;
+        let mut data = [0; HEADER];
+        file.read_exact(&mut data).ok()?;
         let links = match data.get(..8)? {
             b"MSYS0002" => 0, // Original fragments carry no continuity information.
             magic if magic == MAGIC => 16,
@@ -121,14 +129,10 @@ impl Segment {
         if !(MIN_RUN..=CHUNK).contains(&n) {
             return None;
         }
-        let end = HEADER + links + 22 * n;
-        let raw = data.get(HEADER..end)?;
-        let key = blake3::hash(raw);
+        let mut raw = vec![0; links + 22 * n];
+        file.read_exact(&mut raw).ok()?;
+        let key = blake3::hash(&raw);
         if key.as_bytes() != data.get(12..HEADER)? {
-            return None;
-        }
-        let track = Track::read(&data[end..], key.as_bytes(), rate, channels).ok()?;
-        if track.frames() != (n * HOP) as u64 {
             return None;
         }
         let mut prints = Vec::with_capacity(n);
@@ -155,6 +159,17 @@ impl Segment {
             }
             prints.push(p);
         }
+        Some((id, prev, next, prints, file, key))
+    }
+
+    fn load(path: PathBuf, rate: u32, channels: usize) -> Option<Self> {
+        let (id, prev, next, prints, file, key) = Self::header(&path)?;
+        let mut data = Vec::new();
+        file.take(600_000).read_to_end(&mut data).ok()?;
+        let track = Track::read(&data, key.as_bytes(), rate, channels).ok()?;
+        if track.frames() != (prints.len() * HOP) as u64 {
+            return None;
+        }
         Some(Self {
             id,
             path: Some(path),
@@ -174,28 +189,9 @@ struct Library {
     blocks: usize,
 }
 impl Library {
-    fn open(dir: &Path, rate: u32, channels: usize) -> Self {
-        let mut lib = Self::default();
-        let mut files: Vec<_> = fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "bin"))
-            .collect();
-        files.sort();
-        for path in files {
-            if let Some(s) = Segment::load(path, rate, channels) {
-                for path in lib.insert(s) {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-        lib
-    }
-    fn insert(&mut self, s: Segment) -> Vec<PathBuf> {
+    fn insert(&mut self, s: Segment) -> Vec<Arc<Segment>> {
         let mut expired = Vec::new();
-        while self.blocks + s.prints.len() > MAX_BLOCKS {
+        while self.blocks + s.prints.len() > RECENT {
             let id = self.order.pop_front().unwrap();
             let old = self.segments.remove(&id).unwrap();
             self.blocks -= old.prints.len();
@@ -207,9 +203,7 @@ impl Library {
                     }
                 }
             }
-            if let Some(path) = &old.path {
-                expired.push(path.clone());
-            }
+            expired.push(old);
         }
         self.blocks += s.prints.len();
         for (i, p) in s.prints.iter().enumerate() {
@@ -233,6 +227,7 @@ pub struct StreamCache {
     recent_tempo: Option<(f32, usize)>,
     pub buildup: f32,
     library: Library,
+    retention: Retention,
     analyzer: Analyzer,
     reader: Reader,
     live: Vec<Snapshot>,
@@ -258,11 +253,8 @@ impl StreamCache {
                 false
             }
         });
-        let library = dir
-            .as_ref()
-            .map(|path| Library::open(path, rate, channels))
-            .unwrap_or_default();
-        let background = Background::new(dir, &library)
+        let retention = Retention::open(dir.as_deref());
+        let background = Background::new(dir, rate, channels)
             .map_err(|e| eprintln!("Context worker unavailable: {e}"))
             .ok();
         Ok(Self {
@@ -274,7 +266,8 @@ impl StreamCache {
             buildup: 0.,
             rate,
             channels,
-            library,
+            library: Library::default(),
+            retention,
             analyzer,
             reader,
             live: Vec::new(),
@@ -290,6 +283,18 @@ impl StreamCache {
             silent: 0,
         })
     }
+    fn insert(&mut self, segment: Segment) {
+        if self.library.segments.contains_key(&segment.id) {
+            return;
+        }
+        let expired = self.library.insert(segment);
+        if self.background.as_ref().is_some_and(Background::persistent) {
+            for old in expired {
+                self.retention.forget(&old);
+            }
+        }
+    }
+
     fn commit(&mut self) {
         let prev = std::mem::take(&mut self.prev);
         let next = if self.matched >= 32 { self.prefix } else { 0 };
@@ -332,13 +337,15 @@ impl StreamCache {
             prev,
             next,
         };
-        self.library.insert(segment);
-        if let Some(bg) = &mut self.background {
-            bg.submit(&self.library);
+        let repeated = self.retention.repeated(&segment.prints);
+        self.insert(segment);
+        if repeated && let Some(bg) = &self.background {
+            self.retention.promote(&self.library.segments[&id], bg);
         }
         self.prev = id;
     }
     pub fn gap(&mut self) {
+        self.retention.reset();
         self.recent_tempo = None;
         self.commit();
         self.prev = 0;
@@ -471,6 +478,16 @@ impl StreamCache {
         }
         let print = self.fingerprint(pcm);
         self.seen += 1;
+        if let Some(bg) = &self.background
+            && let Ok((id, loaded)) = bg.loaded.try_recv()
+            && self.retention.received(id, loaded.is_some())
+            && let Some(s) = loaded
+        {
+            self.insert(s);
+        }
+        self.cursor = self
+            .cursor
+            .filter(|p| self.library.segments.contains_key(&p.segment));
         let mut next = self.cursor.and_then(|mut c| {
             c.block += 1;
             let old = &self.library.segments[&c.segment];
@@ -492,6 +509,7 @@ impl StreamCache {
         });
         if next.is_none() {
             if let Some(old) = self.cursor {
+                self.retention.reset();
                 // A replay that reached the known end can extend that timeline.
                 // Losing a match in the middle (seek, notification) cannot.
                 let tail = old.block + 1 == self.library.segments[&old.segment].prints.len()
@@ -506,6 +524,13 @@ impl StreamCache {
                 self.commit();
             }
             next = self.locate(print);
+            if next.is_none()
+                && let Some(bg) = &self.background
+                && let Some(id) = self.retention.lookup(print)
+                && !self.library.segments.contains_key(&id)
+            {
+                self.retention.load(id, bg);
+            }
             if let Some(c) = next {
                 // Remove the recognition window already present at the start
                 // of the known suffix. Wait for sustained overlap before linking.
@@ -528,6 +553,29 @@ impl StreamCache {
                 self.prev = 0;
             }
             next = next.filter(|c| self.library.segments.contains_key(&c.segment));
+        }
+        if let Some(c) = next {
+            if let Some(bg) = &mut self.background {
+                if self.cursor.is_none_or(|old| old.segment != c.segment) {
+                    self.library.order.retain(|&id| id != c.segment);
+                    self.library.order.push_back(c.segment);
+                }
+                if self.matched == 16
+                    || (self.matched > 16
+                        && self.cursor.is_some_and(|old| old.segment != c.segment))
+                {
+                    bg.submit(&self.library, c.segment);
+                }
+                if let Some(id) = self
+                    .retention
+                    .observe(&self.library.segments[&c.segment], bg)
+                    && !self.library.segments.contains_key(&id)
+                {
+                    self.retention.load(id, bg);
+                }
+            }
+        } else {
+            self.retention.reset();
         }
         self.cursor = next;
         let event = self.resolve(&mut snapshot, next);
@@ -658,13 +706,17 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn signal(seed: u32, blocks: usize) -> Vec<f32> {
-        let mut x = seed;
+    fn signal(mut seed: u32, blocks: usize) -> Vec<f32> {
+        stream(&mut seed, blocks)
+    }
+    fn stream(state: &mut u32, blocks: usize) -> Vec<f32> {
         (0..blocks * HOP)
             .map(|_| {
+                let mut x = *state;
                 x ^= x << 13;
                 x ^= x >> 17;
                 x ^= x << 5;
+                *state = x;
                 x as i32 as f32 / i32::MAX as f32 * 0.2
             })
             .collect()
@@ -675,6 +727,158 @@ mod tests {
             .iter()
             .filter(|b| cache.process(&b[..]).1)
             .count()
+    }
+
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+            .collect()
+    }
+
+    // Seed an existing disk library independently of the admission rules.
+    // Random samples used in seek tests deliberately have no musical grid.
+    fn seed(c: &StreamCache, dir: &Path) {
+        for s in c.library.segments.values() {
+            s.save(dir).unwrap();
+        }
+    }
+
+    fn warm(c: &mut StreamCache, pcm: &[f32]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        for b in pcm.as_chunks::<HOP>().0 {
+            let (_, hit) = c.process(b);
+            if hit && c.matched >= 16 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("cold segment was not recognized");
+    }
+
+    #[test]
+    fn first_pass_is_bounded_and_never_persisted() {
+        first_pass(36);
+    }
+
+    #[test]
+    #[ignore = "one hour of synthetic 48 kHz audio"]
+    fn hour_of_unrepeated_audio() {
+        first_pass((3600_usize * 48000).div_ceil(CHUNK * HOP));
+    }
+
+    fn first_pass(chunks: usize) {
+        let dir = tempdir().unwrap();
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        let mut state = 1;
+        for i in 0..chunks {
+            let mut pcm = stream(&mut state, CHUNK);
+            for x in &mut pcm {
+                *x *= 0.01;
+            }
+            for n in ((24000 - i * CHUNK * HOP % 24000) % 24000..pcm.len()).step_by(24000) {
+                pcm[n] = 1.;
+            }
+            assert_eq!(feed(&mut c, &pcm), 0);
+            assert!(c.library.blocks <= RECENT);
+        }
+        c.gap();
+        assert_eq!(
+            c.retention.repeated(&signal_prints(1)),
+            chunks * CHUNK <= MAX_BLOCKS + RECENT
+        );
+        drop(c);
+        assert!(files(dir.path()).is_empty());
+    }
+
+    fn signal_prints(seed: u32) -> Vec<Print> {
+        let mut cache = StreamCache::open(None, 48000, 1).unwrap();
+        signal(seed, CHUNK)
+            .as_chunks::<HOP>()
+            .0
+            .iter()
+            .map(|p| cache.fingerprint(p))
+            .collect()
+    }
+
+    #[test]
+    fn long_song_is_admitted_from_sparse_history_only_on_replay() {
+        let dir = tempdir().unwrap();
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        let mut song = signal(1899, CHUNK);
+        for v in &mut song {
+            *v *= 0.01;
+        }
+        for i in (0..song.len()).step_by(24000) {
+            song[i] = 1.;
+        }
+        feed(&mut c, &song);
+        let mut state = 77;
+        for _ in 0..RECENT / CHUNK {
+            feed(&mut c, &stream(&mut state, CHUNK));
+        }
+        c.gap();
+        assert!(files(dir.path()).is_empty());
+        assert_eq!(feed(&mut c, &song[73..]), 0);
+        c.gap();
+        drop(c);
+        assert_eq!(files(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn repeated_music_survives_stream_and_loads_only_on_demand() {
+        let dir = tempdir().unwrap();
+        let mut music = signal(293, CHUNK);
+        for v in &mut music {
+            *v *= 0.01;
+        }
+        for i in (0..music.len()).step_by(24000) {
+            music[i] = 1.;
+        }
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        feed(&mut c, &music);
+        c.gap();
+        assert!(files(dir.path()).is_empty());
+        for _ in 0..3 {
+            assert!(feed(&mut c, &music[..400 * HOP]) > 380);
+            c.gap();
+        }
+        assert!(files(dir.path()).is_empty());
+        assert!(feed(&mut c, &music) > 2000);
+        c.gap();
+        drop(c);
+        let saved = files(dir.path());
+        assert_eq!(saved.len(), 1);
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        assert_eq!(c.library.blocks, 0);
+        let mut state = 1;
+        for _ in 0..18 {
+            feed(&mut c, &stream(&mut state, CHUNK));
+        }
+        c.gap();
+        warm(&mut c, &music);
+        assert!(c.library.segments.values().any(|s| s.path.is_some()));
+        drop(c);
+        assert_eq!(files(dir.path()), saved);
+    }
+
+    #[test]
+    fn repeated_quiet_noise_does_not_qualify_for_disk() {
+        let dir = tempdir().unwrap();
+        let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        let mut noise = signal(983, CHUNK);
+        for v in &mut noise {
+            *v *= 0.003;
+        }
+        feed(&mut c, &noise);
+        c.gap();
+        assert!(feed(&mut c, &noise) > 2000);
+        c.gap();
+        drop(c);
+        assert!(files(dir.path()).is_empty());
     }
     #[test]
     fn tempo_guard_expires_without_changing_phase_or_events() {
@@ -827,8 +1031,14 @@ mod tests {
         c.gap();
         assert_eq!(feed(&mut c, &b[..240 * HOP]), 0);
         c.gap();
+        seed(&c, dir.path());
         drop(c);
         let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        assert_eq!(c.library.blocks, 0);
+        warm(&mut c, &a);
+        c.gap();
+        warm(&mut c, &b);
+        c.gap();
         assert_eq!(c.library.order.len(), 2);
         for start in [12, 255, 100 * HOP + 137, 3 * HOP, 220 * HOP + 17] {
             let fragment: Vec<_> = a[start..start + 60 * HOP]
@@ -860,8 +1070,15 @@ mod tests {
         c.gap();
         assert!(feed(&mut c, &pcm[..380 * HOP]) > 170);
         c.gap();
+        seed(&c, dir.path());
         drop(c);
         let mut c = StreamCache::open(Some(dir.path().into()), 48000, 1).unwrap();
+        warm(&mut c, &pcm[200 * HOP..]);
+        c.gap();
+        warm(&mut c, &pcm[450 * HOP..]);
+        c.gap();
+        warm(&mut c, &pcm);
+        c.gap();
         assert_eq!(c.library.blocks, 720);
         assert_eq!(c.library.order.len(), 3);
         assert_eq!(c.library.segments[&c.library.order[1]].prev, center);
@@ -931,6 +1148,7 @@ mod tests {
         let mut c = StreamCache::open(Some(dir.path().into()), 44100, 1).unwrap();
         feed(&mut c, &a);
         c.gap();
+        seed(&c, dir.path());
         drop(c);
         let path = fs::read_dir(dir.path())
             .unwrap()
@@ -961,7 +1179,13 @@ mod tests {
             c.process(b);
         }
         c.gap();
+        assert!(files(dir.path()).is_empty());
+        for b in pcm.as_chunks::<512>().0 {
+            c.process(b);
+        }
+        c.gap();
         drop(c);
+        println!("saved {} fragments", files(dir.path()).len());
         let mut c = StreamCache::open(Some(dir.path().into()), 48000, 2).unwrap();
         for offset in [0, 45 * 48000 + 73, 12 * 48000 + 183, 98 * 48000 + 1] {
             let mut hits = 0;

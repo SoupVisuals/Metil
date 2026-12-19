@@ -23,27 +23,39 @@ pub struct Emotion {
 }
 
 impl Emotion {
+    // MERT's V and A tend to move together. Require clearer positive
+    // valence for energetic Upbeat than for quiet Calm.
+    pub fn valence_boundary(self) -> f32 {
+        0.50 - 0.14 * ((0.50 - self.arousal) / 0.10).clamp(0., 1.)
+            + 0.07 * ((self.arousal - 0.50) / 0.20).clamp(0., 1.)
+    }
+
+    pub fn neutral_distance(self) -> f32 {
+        ((self.valence - 0.50) / 0.12).hypot((self.arousal - 0.50) / 0.09)
+    }
+
     // Articulation alone cannot distinguish a light motif from sad staccato.
     // Share the boundary with the radar instead of voting twice.
     pub fn playful_margin(self) -> f32 {
         if !self.detached {
             return -1.;
         }
-        (self.valence - 0.54)
-            .min(self.arousal - 0.30)
-            .min(0.72 - self.arousal)
+        (self.valence - (self.valence_boundary() + 0.04).max(0.43))
+            .min(self.arousal - 0.22)
+            .min(0.82 - self.arousal)
+            .min((self.neutral_distance() - 1.) * 0.10)
     }
 
-    pub fn label(self) -> (&'static str, u32) {
+    pub fn label(self) -> &'static str {
         if self.playful_margin() > 0. {
-            return ("Playful", 0x85e5b0);
+            return "Playful";
         }
         match (self.valence, self.arousal) {
-            (v, a) if (v - 0.5).hypot(a - 0.5) < 0.085 => ("Neutral", 0x98a9c4),
-            (v, a) if v >= 0.5 && a >= 0.5 => ("Upbeat", 0xffbc78),
-            (_, a) if a >= 0.5 => ("Tense", 0xf48da2),
-            (v, _) if v >= 0.5 => ("Calm", 0x63ebdc),
-            _ => ("Melancholy", 0x98aaff),
+            _ if self.neutral_distance() < 1. => "Neutral",
+            (v, a) if v >= self.valence_boundary() && a >= 0.5 => "Upbeat",
+            (_, a) if a >= 0.5 => "Tense",
+            (v, _) if v >= self.valence_boundary() => "Calm",
+            _ => "Melancholy",
         }
     }
 }
@@ -95,11 +107,16 @@ impl Activity {
         }
     }
 
-    fn measure(&self, input: &[f32]) -> f32 {
+    fn measure(&self, input: &[f32]) -> Sound {
         let mut work = self.fft.make_input_vec();
         let mut bins = self.fft.make_output_vec();
         let mut scratch = self.fft.make_scratch_vec();
         let mut prev = [0.; 380];
+        let mut melody = Vec::with_capacity(input.len() / (RATE / 50));
+        let mut bass = Vec::with_capacity(melody.capacity());
+        let mut pitches = Vec::with_capacity(melody.capacity());
+        let mut history = [[0.; 104]; 5];
+        let (mut sustain, mut brightness, mut mids) = (0., 0., 0.);
         let (mut energy, mut change, mut treble) = (0., 0., 0.);
         for (i, frame) in input.windows(1024).step_by(RATE / 50).enumerate() {
             for ((y, x), w) in work.iter_mut().zip(frame).zip(&self.window) {
@@ -120,26 +137,158 @@ impl Activity {
                 }
                 prev[k] = mag;
             }
-            energy += total.sqrt();
+            let level = total.sqrt();
+            energy += level;
+            let band = |bins: &[f32]| bins.iter().map(|x| x * x).sum::<f32>().sqrt();
+            bass.push(band(&prev[2..8]));
+            mids += band(&prev[11..86]);
+            brightness += band(&prev[107..]);
+            // Cosine similarity of the low and middle spectrum 100 ms apart.
+            let scale = band(&prev[2..106]).max(1e-8).recip();
+            for (old, mag) in history[i % 5].iter_mut().zip(&prev[2..106]) {
+                let normalized = mag * scale;
+                sustain += *old * normalized;
+                *old = normalized;
+            }
+            // Follow narrow peaks at 258–1992 Hz above their surroundings.
+            // A steady bass or broadband drum hit shouldn't mask note gaps.
+            let mut peak = 0.;
+            let mut bin = 0;
+            for k in 11..=85 {
+                let mag = prev[k] - 0.5 * (prev[k - 3] + prev[k + 3]);
+                if mag > peak {
+                    peak = mag;
+                    bin = k;
+                }
+            }
+            if peak > 0.20 * level {
+                pitches.push((i, bin, peak / 256.));
+            }
+            melody.push(peak / 256.);
             if i > 0 {
                 change += flux.sqrt();
                 treble += high.sqrt();
             }
         }
-        if energy < 1e-5 {
-            return 0.5;
+        if energy < 1e-5 || melody.len() < 6 {
+            return Sound {
+                activity: 0.5,
+                ..Default::default()
+            };
         }
         // Reference flux ratios for moderate activity. No track-specific state.
-        (0.5 + 2. * (change / energy - 0.29) + 3. * (treble / energy - 0.063)).clamp(0., 1.)
+        let activity =
+            (0.5 + 2. * (change / energy - 0.29) + 3. * (treble / energy - 0.063)).clamp(0., 1.);
+        let n = melody.len();
+        let detached = detached_notes(input) || recurring_attacks(&melody, true);
+        // Ignore weak partials and one-bin drift of the dominant peak.
+        let threshold = *melody.select_nth_unstable_by(n * 9 / 10, f32::total_cmp).1 * 0.5;
+        pitches.retain(|p| p.2 > threshold);
+        let changes = pitches
+            .windows(2)
+            .filter(|w| w[1].0 - w[0].0 < 12 && w[0].1.abs_diff(w[1].1) >= 2)
+            .count();
+        let gaps = pitches
+            .windows(2)
+            .filter(|w| (3..12).contains(&(w[1].0 - w[0].0)))
+            .count();
+        let rate = 50. / n as f32;
+        Sound {
+            activity,
+            detached,
+            sustain: sustain / (n - 5) as f32,
+            bass: bass.iter().sum::<f32>() / energy,
+            mids: mids / energy,
+            pulse: periodicity(&mut bass),
+            brightness: brightness / energy,
+            changes: changes as f32 * rate,
+            gaps: gaps as f32 * rate,
+        }
+    }
+}
+
+// Normalized bass autocorrelation for pulse periods of 320–700 ms.
+fn periodicity(bass: &mut [f32]) -> f32 {
+    if bass.len() < 100 {
+        return 0.;
+    }
+    let mean = bass.iter().sum::<f32>() / bass.len() as f32;
+    for x in bass.iter_mut() {
+        *x -= mean;
+    }
+    (16..=35)
+        .map(|lag| {
+            let (mut xx, mut yy, mut xy) = (0., 0., 0.);
+            for (&a, &b) in bass.iter().zip(&bass[lag..]) {
+                xx += a * a;
+                yy += b * b;
+                xy += a * b;
+            }
+            xy / (xx * yy).sqrt().max(1e-8)
+        })
+        .fold(0., f32::max)
+}
+
+#[derive(Default)]
+struct Sound {
+    activity: f32,
+    detached: bool,
+    sustain: f32,
+    bass: f32,
+    mids: f32,
+    pulse: f32,
+    brightness: f32,
+    changes: f32,
+    gaps: f32,
+}
+
+impl Sound {
+    fn estimate(&self, v: f32, a: f32) -> Emotion {
+        let mut e = combine(v, a, self.activity, self.detached);
+        let ramp = |x: f32, low: f32, high: f32| ((x - low) / (high - low)).clamp(0., 1.);
+        // Without a sustained bass, changing notes lower spectral similarity
+        // and inflate relative flux. Trust the model's low energy more when
+        // the midrange carries the phrase and the high end remains soft.
+        let gentle = ramp(self.mids, 0.35, 0.55)
+            * (1. - ramp(self.bass, 0.50, 0.70))
+            * ramp(self.sustain, 0.62, 0.74)
+            * (1. - ramp(self.brightness, 0.12, 0.22))
+            * (1. - ramp(a, 0.38, 0.50));
+        e.arousal -= gentle * (e.arousal - a).max(0.);
+        let calm = ramp(self.sustain, 0.85, 0.92).max(gentle)
+            * (1. - ramp(e.arousal, 0.38, 0.50))
+            * ramp(v, 0.19, 0.28);
+        e.valence += calm * (0.42 - e.valence).max(0.);
+        // A dominant bass with little pitch movement is poor evidence for
+        // a playful tune, even when the amplitude envelope has short hits.
+        let bass_pattern = ramp(self.bass, 0.40, 0.60) * (1. - ramp(self.changes, 1.5, 4.0));
+        let drive = bass_pattern * ramp(e.arousal, 0.50, 0.65) * ramp(self.activity, 0.40, 0.58);
+        e.valence -= 0.26 * drive * ramp(v, 0.40, 0.65);
+        // A subdued, very repetitive accompaniment favours the center.
+        let background = ramp(self.pulse, 0.75, 0.93)
+            * (1. - drive)
+            * (1. - ramp((v - 0.5).abs(), 0.20, 0.30))
+            * (1. - ramp(self.brightness, 0.13, 0.20))
+            * (1. - ramp((e.arousal - 0.5).abs(), 0.17, 0.25));
+        e.valence += 0.75 * background * (0.5 - e.valence);
+        e.arousal += 0.75 * background * (0.5 - e.arousal);
+        // Short, separated pitches can be faster than the beat. Reject
+        // erratic peak changes from broadband noise and dense percussion.
+        let quick = self.brightness > 0.20 && self.gaps > 1.5 && (2.0..7.0).contains(&self.changes);
+        let bass_hits = bass_pattern > 0.65 && self.gaps < 1.5;
+        e.detached = (self.detached || quick) && !bass_hits && drive < 0.35 && background < 0.5;
+        e
     }
 }
 
 fn combine(valence: f32, arousal: f32, activity: f32, detached: bool) -> Emotion {
-    // Percussion is evidence of energy, but not necessarily of negative
-    // valence. Only disambiguate near-neutral model outputs.
+    // Very low spectral motion also pulls MERT valence down. Extend the
+    // correction into the quiet range, tapering to zero for dark passages.
+    let center = (1. - (valence - 0.5).abs() / 0.12).max(0.);
+    let quiet =
+        ((0.30 - activity) / 0.20).clamp(0., 1.) * (1. - (valence - 0.36).abs() / 0.10).max(0.);
     Emotion {
-        valence: (valence - (activity - 0.5) * 0.12 * (1. - (valence - 0.5).abs() / 0.12).max(0.))
-            .clamp(0., 1.),
+        valence: (valence - (activity - 0.5) * 0.12 * center.max(quiet)).clamp(0., 1.),
         arousal: 0.60 * arousal + 0.40 * activity,
         detached,
     }
@@ -187,12 +336,7 @@ impl Model {
             values.len() == 2 && values.iter().all(|x| (0.0..=1.).contains(x)),
             "Invalid MERT result"
         );
-        Ok(Some(combine(
-            values[0],
-            values[1],
-            self.1.measure(&input),
-            detached_notes(&input),
-        )))
+        Ok(Some(self.1.measure(&input).estimate(values[0], values[1])))
     }
 }
 
@@ -205,20 +349,27 @@ fn detached_notes(input: &[f32]) -> bool {
         .iter()
         .map(|block| (block.iter().map(|x| x * x).sum::<f32>() / block.len() as f32).sqrt())
         .collect();
+    recurring_attacks(&envelope, false)
+}
+
+fn recurring_attacks(envelope: &[f32], melodic: bool) -> bool {
     let n = envelope.len();
     if n < 150 {
         return false;
     }
-    let mut sorted = envelope.clone();
+    let mut sorted = envelope.to_vec();
     sorted.sort_unstable_by(f32::total_cmp);
     let peak = sorted[n * 9 / 10];
-    if peak < 0.001 || sorted[n / 5] > 0.26 * peak {
+    let floor = sorted[n / 5];
+    if peak < 0.001 || floor > (if melodic { 0.55 } else { 0.26 }) * peak {
         return false;
     }
+    let baseline = if melodic { floor } else { 0. };
+    let peak = peak - baseline;
     let mut start = None;
     let mut hits = Vec::new();
     for (i, w) in envelope.windows(3).enumerate() {
-        let level = (w[0] + 2. * w[1] + w[2]) * 0.25;
+        let level = (w[0] + 2. * w[1] + w[2]) * 0.25 - baseline;
         if level < 0.30 * peak {
             if let Some(at) = start.take()
                 && (2..=18).contains(&(i - at))
@@ -577,16 +728,29 @@ fn contextual(values: &[Option<Emotion>], i: usize) -> Option<Emotion> {
     }
     left = left.max(right.saturating_sub(8));
     let notes = &values[left..=right];
-    let detached = notes.iter().flatten().filter(|v| v.detached).count();
-    // A repeated motif can contain rests. A single detached window
-    // surrounded by sustained music is not evidence of a motif.
-    result.detached = detached >= 3;
+    // Give a motif room for rests and one outlier, but expire evidence
+    // older than one model window. A sad staccato preceding a new, brighter
+    // phrase must not supply that phrase's Playful votes.
+    let nearby = &values[left.max(i.saturating_sub(WINDOW))..=right.min(i + WINDOW)];
+    let articulation = |mut e: Emotion| {
+        e.detached = true;
+        let playful = e.playful_margin() > 0.;
+        let supports = |v: &Emotion| v.detached && (!playful || v.playful_margin() > 0.);
+        e.detached = notes
+            .iter()
+            .flatten()
+            .filter(|v| supports(v))
+            .nth(2)
+            .is_some()
+            && nearby.iter().flatten().any(supports);
+        e
+    };
 
     let end = right.min(i + 2);
     let begin = left.max(end.saturating_sub(4));
     let recent = &values[begin..=end];
     if recent.len() < 3 {
-        return Some(result);
+        return Some(articulation(result));
     }
     // Two consistent strong observations can confirm a new live section
     // without waiting for a third vote. A single outlier cannot.
@@ -597,7 +761,7 @@ fn contextual(values: &[Option<Emotion>], i: usize) -> Option<Emotion> {
     {
         result.valence = (result.valence + prev.valence) * 0.5;
         result.arousal = (result.arousal + prev.arousal) * 0.5;
-        return Some(result);
+        return Some(articulation(result));
     }
     let median = |field: fn(&Emotion) -> f32| {
         let mut buf = [0.; 5];
@@ -610,7 +774,7 @@ fn contextual(values: &[Option<Emotion>], i: usize) -> Option<Emotion> {
     };
     result.valence = median(|e| e.valence);
     result.arousal = median(|e| e.arousal);
-    Some(result)
+    Some(articulation(result))
 }
 
 // Predictions refer to slot centers. Never bridge an unknown or silent slot.
@@ -635,6 +799,87 @@ fn interpolate(values: &[Option<Emotion>], position: f64) -> Option<Emotion> {
 mod tests {
     use super::*;
     #[test]
+    fn soft_midrange_survives_bass_dropouts() {
+        // Rounded measurements from the intro, break and outro of Lofi Chill.
+        for (v, a, activity, bass, mids, sustain, brightness) in [
+            (0.30, 0.27, 0.30, 0.15, 0.62, 0.85, 0.02),
+            (0.31, 0.28, 0.72, 0.46, 0.56, 0.73, 0.10),
+            (0.29, 0.26, 0.33, 0.11, 0.85, 0.84, 0.05),
+            (0.31, 0.29, 0.59, 0.07, 0.86, 0.72, 0.09),
+        ] {
+            let sound = Sound {
+                activity,
+                bass,
+                mids,
+                sustain,
+                brightness,
+                ..Default::default()
+            };
+            let e = sound.estimate(v, a);
+            assert_eq!(e.label(), "Calm");
+            assert_eq!(sound.estimate(0.15, a).label(), "Melancholy");
+            assert!(e.arousal <= combine(v, a, activity, false).arousal);
+        }
+        let heavy = Sound {
+            activity: 0.60,
+            bass: 0.78,
+            mids: 0.48,
+            sustain: 0.76,
+            brightness: 0.14,
+            ..Default::default()
+        };
+        assert_eq!(heavy.estimate(0.35, 0.32).label(), "Melancholy");
+    }
+
+    #[test]
+    fn same_model_scores_different_accompaniment() {
+        let mut sound = Sound {
+            activity: 0.7,
+            bass: 0.8,
+            changes: 1.,
+            detached: true,
+            ..Default::default()
+        };
+        assert_eq!(sound.estimate(0.74, 0.75).label(), "Tense");
+        sound.activity = 0.38;
+        assert_eq!(sound.estimate(0.77, 0.80).label(), "Upbeat");
+        sound.activity = 0.70;
+        sound.detached = false;
+        sound.changes = 5.;
+        assert_eq!(sound.estimate(0.74, 0.75).label(), "Upbeat");
+        sound.brightness = 0.3;
+        sound.gaps = 3.;
+        assert_eq!(sound.estimate(0.74, 0.75).label(), "Playful");
+        let mut soft = Sound {
+            activity: 0.2,
+            sustain: 0.94,
+            ..Default::default()
+        };
+        assert_eq!(soft.estimate(0.30, 0.26).label(), "Calm");
+        assert_eq!(soft.estimate(0.15, 0.26).label(), "Melancholy");
+        soft.sustain = 0.75;
+        assert_eq!(soft.estimate(0.30, 0.26).label(), "Melancholy");
+    }
+
+    #[test]
+    fn regular_background_reduces_apparent_energy_without_muting_strong_moods() {
+        let mut bass: Vec<_> = (0..200)
+            .map(|i| if i % 25 < 4 { 1. } else { 0.1 })
+            .collect();
+        let sound = Sound {
+            activity: 0.58,
+            pulse: periodicity(&mut bass),
+            brightness: 0.10,
+            changes: 5.,
+            detached: true,
+            ..Default::default()
+        };
+        assert_eq!(sound.estimate(0.65, 0.65).label(), "Neutral");
+        assert_eq!(sound.estimate(0.92, 0.98).label(), "Upbeat");
+        assert_eq!(periodicity(&mut [0.; 200]), 0.);
+    }
+
+    #[test]
     fn activity_distinguishes_sustained_and_percussive_sound_at_any_gain() {
         let meter = Activity::new();
         let tone: Vec<_> = (0..RATE)
@@ -646,12 +891,12 @@ mod tests {
         }
         let calm = meter.measure(&tone);
         let tense = meter.measure(&attacks);
-        assert_eq!(combine(0.5, 0.5, calm, false).label().0, "Calm");
-        assert_eq!(combine(0.5, 0.5, tense, false).label().0, "Tense");
+        assert_eq!(calm.estimate(0.5, 0.5).label(), "Calm");
+        assert_eq!(tense.estimate(0.5, 0.5).label(), "Tense");
         for x in &mut attacks {
             *x *= 0.05;
         }
-        assert!((meter.measure(&attacks) - tense).abs() < 1e-4);
+        assert!((meter.measure(&attacks).activity - tense.activity).abs() < 1e-4);
     }
     #[test]
     fn stable_motif_survives_rests_and_a_single_outlier() {
@@ -676,12 +921,37 @@ mod tests {
             let live = contextual(&values[..=i], i).unwrap();
             assert!(local.detached);
             assert_eq!(live.detached, i >= 2);
-            assert_eq!(local.label().0, "Melancholy");
-            assert_eq!(live.label().0, "Melancholy");
+            assert_eq!(local.label(), "Melancholy");
+            assert_eq!(live.label(), "Melancholy");
         }
         assert_eq!(contextual(&[rest, rest, note, rest, rest], 2), rest);
         assert_eq!(contextual(&[rest, rest, rest, spike, spike], 4), spike);
         assert_eq!(contextual(&[note, note, note, None, rest], 4), rest);
+    }
+
+    #[test]
+    fn old_articulation_cannot_turn_the_next_phrase_playful() {
+        let motif = Emotion {
+            valence: 0.7,
+            arousal: 0.61,
+            detached: true,
+        };
+        let note = Some(motif);
+        let sustained = Some(Emotion {
+            detached: false,
+            ..motif
+        });
+        let values = [
+            note, note, note, sustained, sustained, sustained, sustained, sustained,
+        ];
+        assert_eq!(contextual(&values, 2).unwrap().label(), "Playful");
+        assert_eq!(contextual(&values, 7).unwrap().label(), "Upbeat");
+        let sad = Some(Emotion {
+            valence: 0.25,
+            ..motif
+        });
+        let changed = [sad, sad, sad, sustained, sustained, sustained];
+        assert_eq!(contextual(&changed, 5).unwrap().label(), "Upbeat");
     }
 
     #[test]
@@ -691,10 +961,10 @@ mod tests {
             arousal: 0.45,
             detached: true,
         });
-        assert_eq!(contextual(&[note, note], 1).unwrap().label().0, "Calm");
-        assert_eq!(contextual(&[note; 3], 2).unwrap().label().0, "Playful");
-        assert_eq!(combine(0.68, 0.8, 1., true).label().0, "Upbeat");
-        assert_eq!(combine(0.25, 0.25, 0., true).label().0, "Melancholy");
+        assert_eq!(contextual(&[note, note], 1).unwrap().label(), "Calm");
+        assert_eq!(contextual(&[note; 3], 2).unwrap().label(), "Playful");
+        assert_eq!(combine(0.68, 0.8, 1., true).label(), "Upbeat");
+        assert_eq!(combine(0.25, 0.25, 0., true).label(), "Melancholy");
         assert_eq!(combine(0.68, 0.8, 1., true).valence, 0.68);
     }
 
@@ -717,6 +987,75 @@ mod tests {
         }
         assert_eq!(interpolate(&[low, None, high], 1.5), None);
     }
+    #[test]
+    fn neutral_background_and_energetic_motifs() {
+        let background = Emotion {
+            valence: 0.59,
+            arousal: 0.52,
+            detached: true,
+        };
+        assert_eq!(
+            contextual(&[Some(background); 5], 2).unwrap().label(),
+            "Neutral"
+        );
+        let motif = Emotion {
+            valence: 0.71,
+            arousal: 0.78,
+            detached: true,
+        };
+        assert_eq!(contextual(&[Some(motif); 5], 2).unwrap().label(), "Playful");
+        assert_eq!(
+            Emotion {
+                detached: false,
+                ..motif
+            }
+            .label(),
+            "Upbeat"
+        );
+        assert_eq!(combine(0.33, 0.3, 0.1, false).label(), "Calm");
+        assert_eq!(combine(0.25, 0.3, 0.1, false).label(), "Melancholy");
+    }
+
+    #[test]
+    fn gentle_music_can_be_calm_or_playful_without_bright_valence() {
+        for (v, a, label) in [
+            (0.40, 0.35, "Calm"),
+            (0.37, 0.39, "Calm"),
+            (0.46, 0.39, "Calm"),
+            (0.35, 0.32, "Melancholy"),
+            (0.34, 0.45, "Melancholy"),
+            (0.49, 0.48, "Neutral"),
+            (0.42, 0.70, "Tense"),
+        ] {
+            let e = Emotion {
+                valence: v,
+                arousal: a,
+                detached: false,
+            };
+            assert_eq!(e.label(), label);
+        }
+        let meter = Activity::new();
+        let tone = |i: usize, hz: f32| (std::f32::consts::TAU * hz * i as f32 / RATE as f32).sin();
+        let mut samples: Vec<_> = (0..RATE * WINDOW)
+            .map(|i| 0.3 * tone(i, 90.) + 0.05 * tone(i, 330.))
+            .collect();
+        assert!(!meter.measure(&samples).detached);
+        for (i, x) in samples.iter_mut().enumerate() {
+            if i % (RATE / 2) < RATE / 6 {
+                *x += 0.15 * tone(i, 660.);
+            }
+        }
+        assert!(!detached_notes(&samples));
+        let detached = meter.measure(&samples).detached;
+        let note = Some(Emotion {
+            valence: 0.46,
+            arousal: 0.29,
+            detached,
+        });
+        assert_eq!(contextual(&[note; 2], 1).unwrap().label(), "Calm");
+        assert_eq!(contextual(&[note; 3], 2).unwrap().label(), "Playful");
+    }
+
     #[test]
     fn detached_notes_require_repeated_short_attacks() {
         let mut samples = vec![0.; RATE * 6];

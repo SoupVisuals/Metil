@@ -32,6 +32,7 @@ fn main() {
             "src/capture.rs",
             "src/system_cache.rs",
             "src/system_cache/background.rs",
+            "src/system_cache/retention.rs",
         ],
     );
 }
